@@ -350,6 +350,13 @@ stderr whenever its place in the queue changes:
 membrake: queued for memory (position 2, needs 1.0 GB)
 ```
 
+`--run-timeout <DURATION>` takes a positive whole number with an optional `s`,
+`m` or `h` suffix (bare numbers are seconds), starts after launch, and pauses
+while the command's leader is stopped. At the deadline check, a running command
+is stopped with exit status 124 and an exited command keeps its status (checks
+are up to 50 ms apart), while nested calls sharing the caller's group ignore the
+limit.
+
 ### Stopping a job and what it leaves
 
 `membrake exec` is the way to stop a job, so that nothing else has to search the

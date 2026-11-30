@@ -11,6 +11,8 @@
 //! loop took 1.5–2.8 times as long, and wall-clock-paced tests failed on an idle Mac.
 //! The exit code is the command's: 128 plus the signal if it dies of one, 127 for a
 //! command that is missing, and 126 for a command that cannot run.
+//! `--run-timeout` begins after launch, pauses while the leader is stopped, and exits 124
+//! after stopping the command's group.
 //!
 //! When the command has exited, whatever it left running in that group is stopped if the job
 //! was interrupted (a signal was passed on to it, or the command died of one) or `--reap` was
@@ -61,6 +63,41 @@ pub struct Args {
     /// Stop what the command leaves running in its group when it ends, even when nothing
     /// interrupted it.
     pub reap: bool,
+    pub run_timeout: Option<RunTimeout>,
+}
+
+#[derive(Clone)]
+pub struct RunTimeout {
+    duration: Duration,
+    text: String,
+}
+
+impl std::str::FromStr for RunTimeout {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const INVALID: &str =
+            "expected a positive whole number of seconds, or a number with s, m or h";
+        let (number, unit) = match text.as_bytes().last() {
+            Some(b's') => (&text[..text.len() - 1], 1),
+            Some(b'm') => (&text[..text.len() - 1], 60),
+            Some(b'h') => (&text[..text.len() - 1], 3600),
+            _ => (text, 1),
+        };
+        if !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(INVALID);
+        }
+        let seconds = number
+            .parse::<u64>()
+            .ok()
+            .and_then(|number| number.checked_mul(unit))
+            .filter(|&seconds| seconds > 0)
+            .ok_or(INVALID)?;
+        Ok(Self {
+            duration: Duration::from_secs(seconds),
+            text: text.into(),
+        })
+    }
 }
 
 /// The client that started an admitted command, distinguished from a later user of its pid.
@@ -382,9 +419,10 @@ fn c_string(text: &OsStr) -> Result<CString, NotRun> {
 }
 
 /// Starts the command as the leader of a new process group, at the caller's priority, with
-/// the new admission in its environment. Returns its pid, which is also its group. Looks up
-/// the program the way a shell does, trying each directory of `PATH`.
-fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<i32, NotRun> {
+/// the new admission in its environment. Returns its pid, which is also its group, and the
+/// time at which `posix_spawn` returned successfully. Looks up the program the way a shell
+/// does, trying each directory of `PATH`.
+fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<(i32, Instant), NotRun> {
     let argv = command
         .iter()
         .map(|a| c_string(a))
@@ -421,7 +459,7 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<i32, NotR
     if rc != 0 {
         return Err(NotRun::of(rc));
     }
-    let outcome = (|| -> Result<i32, NotRun> {
+    let outcome = (|| {
         // SAFETY: `attr` is initialised; the signal sets are initialised before use.
         unsafe {
             let mut default_signals: libc::sigset_t = std::mem::zeroed();
@@ -458,7 +496,7 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<i32, NotR
                 )
             };
             match rc {
-                0 => return Ok(pid),
+                0 => return Ok((pid, Instant::now())),
                 libc::ENOENT | libc::ENOTDIR => last = rc,
                 _ => refused = refused.or(Some(rc)),
             }
@@ -470,10 +508,17 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<i32, NotR
     outcome
 }
 
-/// Waits until the command has exited, and leaves it unreaped: a zombie keeps its pid, and so
-/// its group's number, until `release` collects it. Returns the exit code and whether it
-/// died from a signal.
-fn wait_for_exit(pid: i32) -> Result<bool, String> {
+/// Checks whether the command has exited without reaping it. A zombie keeps its pid, and so
+/// its group's number, until `release` collects it. If it exited, reports whether by signal.
+fn wait_for_exit(pid: i32, nonblocking: bool) -> Result<Option<bool>, String> {
+    let options = libc::WEXITED | if nonblocking { libc::WNOHANG } else { 0 };
+    wait_status(pid, options)
+        .map(|status| status.map(|code| matches!(code, libc::CLD_KILLED | libc::CLD_DUMPED)))
+}
+
+/// Observe the child directly without consuming its status. `waitpid` with stop and
+/// continue flags can reap a child that has exited, releasing the group's number too early.
+fn wait_status(pid: i32, options: libc::c_int) -> Result<Option<libc::c_int>, String> {
     loop {
         // SAFETY: zeroed siginfo is a valid out-parameter.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -483,15 +528,53 @@ fn wait_for_exit(pid: i32) -> Result<bool, String> {
                 libc::P_PID,
                 pid as libc::id_t,
                 &mut info,
-                libc::WEXITED | libc::WNOWAIT,
+                options | libc::WNOWAIT,
             )
         };
         if rc == 0 {
-            return Ok(matches!(info.si_code, libc::CLD_KILLED | libc::CLD_DUMPED));
+            // Darwin can report CLD_CONTINUED with a zero PID when the child catches SIGCONT.
+            // When WNOHANG finds no event, the zeroed buffer's code stays zero.
+            return Ok((info.si_code != 0).then_some(info.si_code));
         }
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e.to_string());
+        }
+    }
+}
+
+/// Returns `None` for expiry or `Some` for an exit, with whether it was by signal.
+/// Stopped intervals are measured from the observations of stop and resume.
+fn wait_for_run(pid: i32, started: Instant, limit: Duration) -> Result<Option<bool>, String> {
+    const LOOK: Duration = Duration::from_millis(50);
+    let mut elapsed = Duration::ZERO;
+    let mut observed = started;
+    let mut stopped = false;
+    loop {
+        let status = wait_status(
+            pid,
+            libc::WEXITED | libc::WSTOPPED | libc::WCONTINUED | libc::WNOHANG,
+        )?;
+        let now = Instant::now();
+        if !stopped {
+            elapsed += now.duration_since(observed);
+        }
+        observed = now;
+        match status {
+            Some(libc::CLD_EXITED) => return Ok(Some(false)),
+            Some(libc::CLD_KILLED | libc::CLD_DUMPED) => return Ok(Some(true)),
+            Some(libc::CLD_STOPPED) => stopped = true,
+            Some(libc::CLD_CONTINUED) => stopped = false,
+            _ => {}
+        }
+        if stopped {
+            std::thread::sleep(LOOK);
+        } else {
+            let remaining = limit.saturating_sub(elapsed);
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(remaining.min(LOOK));
         }
     }
 }
@@ -544,9 +627,9 @@ fn release(pid: i32, elapsed: Duration) -> (i32, Option<Completion>) {
 // What the command leaves running
 //
 // The group's number cannot go to anyone else while this runs. The command's process, which
-// leads the group, is an unreaped zombie here (`wait_for_exit`), and XNU keeps a zombie in the
-// pid hash and in its process group until its parent reaps it: `forkproc` rejects a pid that
-// `phash_find_locked`, `pghash_exists_locked` or `session_find_locked` finds, and
+// leads the group, is still running or is an unreaped zombie here (`wait_for_exit`). XNU keeps
+// a zombie in the pid hash and in its group until its parent reaps it: `forkproc` rejects
+// a pid that `phash_find_locked`, `pghash_exists_locked` or `session_find_locked` finds, and
 // `reap_child_locked` is where `phash_remove_locked` and `pgrp_leave_locked` happen
 // (bsd/kern/kern_fork.c, kern_exit.c). So no new process, and no new group, takes the number,
 // and every signal below, and every one the handler passes on meanwhile, reaches only the
@@ -595,12 +678,14 @@ fn signallable(group: i32) -> bool {
     unsafe { libc::killpg(group, 0) == 0 }
 }
 
-/// Waits up to `limit` for the group to list only the leader, calling `each` before every
-/// wait. True if it did.
-fn emptied(group: i32, limit: Duration, mut each: impl FnMut()) -> bool {
+/// Waits up to `limit` for the group to list only the exited leader, calling `each` before
+/// every wait. After a timeout, the leader may still be running when cleanup begins.
+fn emptied(group: i32, mut leader_exited: bool, limit: Duration, mut each: impl FnMut()) -> bool {
     let deadline = Instant::now() + limit;
     loop {
-        if listed(group) == Listed::Leader {
+        // Once the leader exits it cannot fork between the wait and the group snapshot.
+        leader_exited = leader_exited || matches!(wait_for_exit(group, true), Ok(Some(_)));
+        if leader_exited && listed(group) == Listed::Leader {
             return true;
         }
         if Instant::now() >= deadline {
@@ -662,20 +747,20 @@ fn signal_pending(before: &libc::sigset_t) -> bool {
     }
 }
 
-/// Stops what is left in the command's group once the command has exited, or says it is there.
-/// `stop`: the job was interrupted, or `--reap` was given. When it left the group alone it
-/// returns with the signals passed on to the command blocked, and the mask to restore once the
-/// command is reaped (see `run_command`).
-fn reap(group: i32, stop: bool) -> Option<libc::sigset_t> {
-    let first = listed(group);
-    if first == Listed::Leader {
+/// Stops the group on a timeout, or deals with leftovers after the command has exited.
+/// `stop`: the job was interrupted, or `--reap` was given. When it leaves the group alone it
+/// returns with forwarded signals blocked until `run_command` reaps the leader.
+fn reap(group: i32, stop: bool, timeout: Option<&RunTimeout>) -> Option<libc::sigset_t> {
+    let leader_exited = timeout.is_none();
+    let first = leader_exited.then(|| listed(group));
+    if first == Some(Listed::Leader) {
         return None;
     }
     // The decision to leave the group alone is made with the signals that would interrupt the
     // job blocked, and one already pending counts: a signal cannot arrive between the decision
     // and acting on it. If the group is left, they stay blocked until the command is reaped
     // and the group unpublished (`release`), so none is passed on to it afterwards either.
-    if !stop {
+    if !stop && let Some(first) = first {
         let before = hold_signals();
         if !FORWARDED.load(Ordering::SeqCst) && !signal_pending(&before) {
             say(&if first == Listed::Unknown {
@@ -697,44 +782,70 @@ fn reap(group: i32, stop: bool) -> Option<libc::sigset_t> {
         }
         restore_signals(&before);
     }
+    let report = |outcome: &str| {
+        if let Some(timeout) = timeout {
+            say(&format!(
+                "run time limit {} reached; {outcome}",
+                timeout.text
+            ));
+        } else {
+            say(outcome);
+        }
+    };
+    let stopped = |escalated| {
+        if timeout.is_some() {
+            report("stopped the command");
+        } else if escalated {
+            report(&format!(
+                "stopped what the command left running in its process group (SIGTERM, then SIGKILL \
+                 after {} s)",
+                REAP_GRACE.as_secs()
+            ));
+        } else {
+            report("stopped what the command left running in its process group (SIGTERM)");
+        }
+    };
     // Stopping always goes the whole way: whatever the group holds, or whether it can be read,
-    // it gets SIGTERM, then SIGKILL after the grace. Only "lists only the leader" ends it early.
+    // it gets SIGTERM, then SIGKILL after the grace. Only the exited leader can be left.
     signal_group(group, libc::SIGTERM);
-    if emptied(group, REAP_GRACE, || {}) {
-        say("stopped what the command left running in its process group (SIGTERM)");
+    if emptied(group, leader_exited, REAP_GRACE, || {}) {
+        stopped(false);
         return None;
     }
     // Again at every look: a member may fork after a SIGKILL has gone out to the others.
     signal_group(group, libc::SIGKILL);
-    if emptied(group, KILL_WAIT, || signal_group(group, libc::SIGKILL)) {
-        say(&format!(
-            "stopped what the command left running in its process group (SIGTERM, then SIGKILL \
-             after {} s)",
-            REAP_GRACE.as_secs()
-        ));
+    if emptied(group, leader_exited, KILL_WAIT, || {
+        signal_group(group, libc::SIGKILL)
+    }) {
+        stopped(true);
         return None;
     }
-    say(&match listed(group) {
-        Listed::Others(n) => format!(
+    let leader_exited = leader_exited || matches!(wait_for_exit(group, true), Ok(Some(_)));
+    match listed(group) {
+        Listed::Others(n) => report(&format!(
             "after SIGTERM and {} s of SIGKILL the command's process group {group} still lists \
              {n} other process(es); left",
             KILL_WAIT.as_secs()
-        ),
-        Listed::Unknown => format!(
+        )),
+        Listed::Unknown => report(&format!(
             "after SIGTERM and SIGKILL the command's process group {group} could not be listed; \
              whether anything is left is not known"
-        ),
-        Listed::Leader => format!(
-            "stopped what the command left running in its process group (SIGTERM, then SIGKILL \
-             after {} s)",
-            REAP_GRACE.as_secs()
-        ),
-    });
+        )),
+        Listed::Leader if leader_exited => stopped(true),
+        Listed::Leader => report(&format!(
+            "after SIGTERM and SIGKILL the command's process group {group} still has its leader; left"
+        )),
+    }
     None
 }
 
 /// Runs the command to its end and reports it to the daemon, if there is one on the line.
-fn run_command(command: &[OsString], stream: UnixStream, reap_always: bool) -> i32 {
+fn run_command(
+    command: &[OsString],
+    stream: UnixStream,
+    reap_always: bool,
+    run_timeout: Option<&RunTimeout>,
+) -> i32 {
     let mut daemon = Some(stream);
     let tell = |daemon: &mut Option<UnixStream>, message: Message| {
         if let Some(stream) = daemon.as_mut()
@@ -752,8 +863,8 @@ fn run_command(command: &[OsString], stream: UnixStream, reap_always: bool) -> i
         _ => None,
     };
     let began = Instant::now();
-    let pid = match spawn(command, admission) {
-        Ok(pid) => pid,
+    let (pid, started) = match spawn(command, admission) {
+        Ok(spawned) => spawned,
         Err(NotRun { code, why }) => {
             say(&format!("{}: {why}", command[0].to_string_lossy()));
             tell(&mut daemon, Message::Done(code, None));
@@ -769,23 +880,36 @@ fn run_command(command: &[OsString], stream: UnixStream, reap_always: bool) -> i
         FORWARDED.store(true, Ordering::SeqCst);
     }
     tell(&mut daemon, Message::Started(pid));
-    let (elapsed, held) = match wait_for_exit(pid) {
-        Ok(signalled) => {
-            let elapsed = began.elapsed();
-            let held = reap(
-                pid,
-                reap_always || signalled || FORWARDED.load(Ordering::SeqCst),
-            );
-            (elapsed, held)
-        }
+    let outcome = match run_timeout {
+        Some(timeout) => wait_for_run(pid, started, timeout.duration),
+        None => wait_for_exit(pid, false),
+    };
+    // The broker's elapsed measurement includes stopped time.
+    let elapsed = began.elapsed();
+    let timed_out = matches!(outcome, Ok(None));
+    let held = match outcome {
+        Ok(Some(signalled)) => reap(
+            pid,
+            reap_always || signalled || FORWARDED.load(Ordering::SeqCst),
+            None,
+        ),
+        Ok(None) => reap(pid, true, run_timeout),
         // The group's number is no longer known to be held.
         Err(why) => {
             GROUP.store(0, Ordering::SeqCst);
             say(&format!("cannot wait for the command: {why}"));
-            (began.elapsed(), None)
+            None
         }
     };
+    const TIMED_OUT: i32 = 124;
+    // If even SIGKILL could not stop the leader, a blocking release would hang past cleanup.
+    if timed_out && !matches!(wait_for_exit(pid, true), Ok(Some(_))) {
+        GROUP.store(0, Ordering::SeqCst);
+        tell(&mut daemon, Message::Done(TIMED_OUT, None));
+        return TIMED_OUT;
+    }
     let (code, stats) = release(pid, elapsed);
+    let code = if timed_out { TIMED_OUT } else { code };
     if let Some(before) = held {
         restore_signals(&before);
     }
@@ -800,6 +924,7 @@ pub fn run(args: Args) -> i32 {
         socket,
         command,
         reap: reap_always,
+        run_timeout,
     } = args;
     if std::env::var(ADMITTED)
         .ok()
@@ -834,7 +959,7 @@ pub fn run(args: Args) -> i32 {
     let mut reconnect = None;
     loop {
         let why = match wait_for_turn(&socket, &request, &mut liveness, &mut reconnect) {
-            Ok(stream) => return run_command(&command, stream, reap_always),
+            Ok(stream) => return run_command(&command, stream, reap_always, run_timeout.as_ref()),
             Err(Stopped::Refused(why)) => {
                 say(&why);
                 return 1;
@@ -941,6 +1066,14 @@ impl Liveness {
 mod tests {
     use super::*;
     use crate::queue::GIB;
+
+    #[test]
+    fn run_timeout_accepts_whole_seconds_minutes_and_hours() {
+        for (text, seconds) in [("90", 90), ("90s", 90), ("15m", 900), ("1h", 3600)] {
+            let timeout: RunTimeout = text.parse().unwrap();
+            assert_eq!(timeout.duration, Duration::from_secs(seconds));
+        }
+    }
 
     #[test]
     fn queued_lines_explain_the_reason_and_preserve_old_daemon_text() {
