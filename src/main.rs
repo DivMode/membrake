@@ -188,6 +188,13 @@ struct ExecArgs {
     /// its own.
     #[arg(long)]
     reap: bool,
+    /// Limit run time after launch (seconds, or a number with s, m or h), pausing while the
+    /// command is stopped and stopping its process group with status 124 if it is still
+    /// running at the deadline check. An exit observed at that check keeps its status
+    /// (checks are up to 50 ms apart), and a nested call sharing its caller's group ignores
+    /// the limit.
+    #[arg(long, value_name = "DURATION", allow_hyphen_values = true)]
+    run_timeout: Option<exec::RunTimeout>,
     /// The command and its arguments, after `--`
     #[arg(last = true, required = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -346,6 +353,7 @@ fn execute_as(cli: Cli, uid: u32, euid: u32) -> Result<ExitCode, String> {
                 socket: a.socket,
                 command: a.command,
                 reap: a.reap,
+                run_timeout: a.run_timeout,
             }) as u8));
         }
     };

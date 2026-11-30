@@ -1661,6 +1661,85 @@ fn queue_a_client_waits_under_freeze_pressure_and_runs_when_it_is_calm() {
 }
 
 #[test]
+fn exec_run_timeout_excludes_time_in_the_queue() {
+    let dir = scratch("timeout-queue");
+    let socket = queue_socket("timeout-queue");
+    let mut script = Script::new(&dir);
+    script.tight(3);
+    let daemon = queue_daemon(&script, &dir, &socket, NOTHING);
+    let command = marker_file(&dir, "command.sh");
+    let ran = marker_file(&dir, "ran");
+    fs::write(&command, "sleep 0.2\nprintf 'ran\\n' > \"$1\"\nexit 7\n").unwrap();
+
+    let queued_at = Instant::now();
+    let mut client = Client::spawn(
+        &dir,
+        "c",
+        &socket,
+        &["--run-timeout", "1"],
+        &["/bin/sh", &command, &ran],
+    );
+    client.wait_said("queued (position 1): memory is tight");
+    // The daemon stays tight until calm readings are appended, so the client is still queued.
+    if let Some(rest) = Duration::from_millis(1200).checked_sub(queued_at.elapsed()) {
+        std::thread::sleep(rest);
+    }
+    assert!(client.running(), "{}", client.said());
+    assert!(
+        !Path::new(&ran).exists(),
+        "the command ran before admission"
+    );
+
+    script.calm(8);
+    assert_eq!(client.code(), Some(7), "{}", client.said());
+    assert_eq!(fs::read_to_string(&ran).unwrap(), "ran\n");
+    assert!(
+        !client.said().contains("run time limit"),
+        "{}",
+        client.said()
+    );
+    assert!(daemon.terminate().success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exec_rejects_invalid_run_timeouts_before_connecting() {
+    let dir = scratch("timeout-usage");
+    let socket = queue_socket("timeout-usage");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for value in [
+        "0",
+        "0h",
+        "-1",
+        "-1s",
+        "1ms",
+        "1.5",
+        "+1",
+        "18446744073709551615h",
+    ] {
+        let mut client = Client::spawn(
+            &dir,
+            "c",
+            &socket,
+            &["--run-timeout", value],
+            &["/usr/bin/true"],
+        );
+        assert_eq!(client.code(), Some(2), "{value:?}: {}", client.said());
+        let said = client.said();
+        assert!(
+            said.contains("--run-timeout") && said.contains("expected a positive whole number"),
+            "{value:?}: {said}"
+        );
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn queue_a_waiting_client_rejoins_after_a_daemon_restart() {
     let dir = scratch("qrestart");
     let socket = queue_socket("restart");
@@ -2340,12 +2419,14 @@ fn queue_a_nested_call_shares_only_a_live_admission() {
     let helper_pid = marker_file(&dir, "helper-pid");
     let run_expired = dir.join("run-expired");
     let expired = dir.join("expired-ran");
+    fs::write(dir.join("slow.sh"), "touch \"$1\"\nexec sleep 20\n").unwrap();
     fs::write(
         &parent,
         r#"set -eu
 touch "$3/parent-ready"
 while [ ! -e "$3/run-live" ]; do sleep 0.05; done
-"$1" exec --socket "$2" --label live -- touch "$3/live-ran"
+"$1" exec --socket "$2" --label live --run-timeout 1s -- sleep 2
+touch "$3/live-ran"
 /bin/sh "$3/helper.sh" "$@" &
 "#,
     )
@@ -2360,7 +2441,7 @@ while [ ! -e "$3/run-expired" ]; do
     [ "$tries" -lt 600 ] || exit 1
     sleep 0.05
 done
-exec "$1" exec --socket "$2" --label expired -- touch "$3/expired-ran"
+exec "$1" exec --socket "$2" --label expired --run-timeout 1s -- /bin/sh "$3/slow.sh" "$3/expired-ran"
 "#,
     )
     .unwrap();
@@ -2389,25 +2470,29 @@ exec "$1" exec --socket "$2" --label expired -- touch "$3/expired-ran"
     );
     let left = Left::read(&helper_pid);
     assert_eq!(client.code(), Some(0));
-    wait_until("the broker to release the parent's reservation", 10, || {
-        script.tight(1);
-        events(&log).contains("parent finished after")
-    });
     assert!(!events(&log).contains("live asks for a turn"));
     assert!(left.alive(), "the helper outlived its admitting parent");
 
     fs::write(run_expired, "").unwrap();
-    wait_until("the expired admission to request a turn", 10, || {
-        assert!(!expired.exists(), "the expired admission ran directly");
-        script.tight(1);
-        events(&log).contains("expired asks for a turn")
-    });
+    script.tight(1);
+    client.wait_said("queued (position 1): memory is tight");
+    assert!(!expired.exists(), "the expired admission ran directly");
     assert!(left.alive(), "the helper is waiting on the new request");
+    script.calm(8);
     wait_until("the helper to be admitted on calm readings", 15, || {
-        script.calm(1);
         expired.exists()
     });
     wait_until("the helper to exit", 10, || !left.alive());
+    wait_until(
+        "the broker to record the expired call's timeout",
+        10,
+        || {
+            script.calm(1);
+            events(&log)
+                .lines()
+                .any(|line| line.contains("expired finished after") && line.contains("(exit 124)"))
+        },
+    );
     assert!(daemon.terminate().success());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -3322,9 +3407,8 @@ fn a_sizes_file_that_blocks_does_not_stop_the_brake_or_the_queue() {
 // ---------------------------------------------------------------------------------------
 // What a command leaves running in its group (nix-config issue 270)
 //
-// The only process these tests signal is their own `membrake exec` client, before it has been
-// reaped. What a command leaves behind is a `sleep 60`, which ends by itself; the tests only
-// look at it, by the pid it wrote down once ready and the start time first seen there.
+// These tests signal only their own exec clients or the group started for their own command.
+// Leftover processes write their pids once ready, and the tests identify them by start time.
 
 /// A process a test's command left behind: its pid, as it wrote it once ready, and its start
 /// time, so that a pid that went to another process is never mistaken for it.
@@ -3367,6 +3451,139 @@ fn leftover(trap: &str, file: &str) -> String {
 /// the cleanup start, only once the test holds the leftover's identity (`Left::read`).
 fn until(go: &str) -> String {
     format!("while [ ! -e {go} ]; do sleep 0.05; done;")
+}
+
+#[test]
+fn exec_run_timeout_sends_term_then_kills_the_remaining_group() {
+    let dir = scratch("timeout-stop");
+    let socket = queue_socket("timeout-stop");
+    let mut script = Script::new(&dir);
+    script.calm(5);
+    let daemon = queue_daemon(&script, &dir, &socket, NOTHING);
+    let command = marker_file(&dir, "command.sh");
+    let leader_pid = marker_file(&dir, "leader");
+    let term = marker_file(&dir, "term");
+    // The background sleep inherits SIGTERM ignored. The leader records SIGTERM and
+    // continues sleeping, so both processes have to be stopped by SIGKILL.
+    fs::write(
+        &command,
+        r#"trap '' TERM
+sleep 60 &
+trap 'printf "TERM\n" > "$2"' TERM
+printf '%s\n' "$$" > "$1"
+wait
+exec sleep 60
+"#,
+    )
+    .unwrap();
+    let mut client = Client::spawn(
+        &dir,
+        "c",
+        &socket,
+        &["--run-timeout", "1s"],
+        &["/bin/sh", &command, &leader_pid, &term],
+    );
+    let leader = Left::read(&leader_pid);
+    let mut inspector = jobs::Inspector::new();
+    assert!(inspector.pids(leader.pid).unwrap().len() >= 2);
+    assert_eq!(client.code(), Some(124), "{}", client.said());
+    assert_eq!(fs::read_to_string(&term).unwrap(), "TERM\n");
+    assert!(
+        inspector.pids(leader.pid).unwrap().is_empty(),
+        "the process group survived"
+    );
+    assert_eq!(
+        client.said(),
+        "membrake: run time limit 1s reached; stopped the command\n"
+    );
+    assert!(daemon.terminate().success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exec_run_timeout_excludes_stopped_time() {
+    let dir = scratch("timeout-paused");
+    let socket = queue_socket("timeout-paused");
+    let mut script = Script::new(&dir);
+    script.calm(5);
+    let daemon = queue_daemon(&script, &dir, &socket, NOTHING);
+    let command = marker_file(&dir, "command.sh");
+    fs::write(
+        &command,
+        r#"trap ':' CONT
+printf '%s\n' "$$" > "$1"
+attempts=0
+while [ ! -e "$2" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 200 ] || exit 1
+    sleep 0.05
+done
+sleep "$3"
+exit 7
+"#,
+    )
+    .unwrap();
+
+    let mut frozen = State::open(&dir.join("freeze-state")).unwrap();
+    for (name, run_for, expected) in [("finish", "0.2", 7), ("expire", "10", 124)] {
+        let pid_file = marker_file(&dir, &format!("{name}-leader"));
+        let go = marker_file(&dir, &format!("{name}-go"));
+        script.calm(1);
+        let mut client = Client::spawn(
+            &dir,
+            name,
+            &socket,
+            &["--run-timeout", "2s"],
+            &["/bin/sh", &command, &pid_file, &go, run_for],
+        );
+        let leader = Left::read(&pid_file);
+        let client_pid = client.pid();
+        let own_leader = || {
+            jobs::bsd_info(leader.pid).filter(|p| {
+                p.start_us == leader.start_us
+                    && p.ppid == client_pid
+                    && p.pgid == p.pid
+                    && !p.zombie
+            })
+        };
+        let own = own_leader().expect("the leader belongs to this test's client");
+        let job = Job {
+            pgid: own.pgid,
+            leader_pid: own.pid,
+            start_us: own.start_us,
+            uid: own.uid,
+            bytes: 0,
+            procs: 1,
+            prefer: false,
+            protected: false,
+            stopped: own.stopped,
+            command: command.clone(),
+        };
+        act::freeze(&mut frozen, &job, membrake::signals::wall(), &mut || {
+            own_leader()
+                .is_none()
+                .then(|| "the test's leader is gone".into())
+        })
+        .unwrap();
+        wait_until("the command's leader to stop", 5, || {
+            own_leader().is_some_and(|p| p.stopped)
+        });
+        std::thread::sleep(Duration::from_secs(3));
+        let was_stopped = own_leader().is_some_and(|p| p.stopped);
+        act::resume(&mut frozen, job.pgid).unwrap();
+        assert!(was_stopped, "{name}: {}", client.said());
+
+        fs::write(&go, "").unwrap();
+        assert_eq!(client.code(), Some(expected), "{name}: {}", client.said());
+        let said = client.said();
+        assert_eq!(
+            said.contains("run time limit"),
+            expected == 124,
+            "{name}: {said}"
+        );
+    }
+    assert!(daemon.terminate().success());
+    let _ = fs::remove_dir_all(&dir);
 }
 
 /// An interrupted command's leftovers are stopped: `SIGTERM` to the group, then `SIGKILL`
