@@ -108,7 +108,7 @@ pub fn signature(argv: &[OsString], label: Option<&str>) -> String {
     }
 }
 
-/// The command-signature portion of a labeled key, for reading pre-upgrade profiles.
+/// The command-signature portion of a labeled key.
 pub(crate) fn legacy_signature(signature: &str) -> Option<&str> {
     let (length, parts) = signature.strip_prefix('#')?.split_once(':')?;
     let length: usize = length.parse().ok()?;

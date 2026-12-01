@@ -1576,6 +1576,33 @@ mod tests {
     }
 
     #[test]
+    fn labeled_jobs_use_command_history_until_their_label_has_its_own() {
+        let argv = ["bun".into(), "run".into(), "check".into()];
+        let first = crate::wire::signature(&argv, Some("first"));
+        let repeated = crate::wire::signature(&argv, Some("repeat"));
+        let mut sizes = crate::sizes::Sizes::default();
+        sizes.record_usage(&first, 2 * GIB, Some(6000), None);
+        sizes.record_usage(&repeated, GIB, Some(3000), None);
+        let learned = |signature: &str| sizes.demand(signature);
+
+        for (label, reserved, cpu) in [
+            (Some("new"), 5 * GIB / 2, 6000),
+            (Some("repeat"), 5 * GIB / 4, 3000),
+            (None, 5 * GIB / 2, 6000),
+        ] {
+            let mut q = Scheduler::with_cpu_budget(24_000);
+            let signature = crate::wire::signature(&argv, label);
+            let id = q.enqueue(1, label.unwrap_or("bun run check").into(), signature, 0.0);
+            assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
+            assert_eq!(
+                (q.reserved(), q.cpu_committed()),
+                (reserved, cpu),
+                "{label:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cpu_heavy_jobs_wait_and_start_in_arrival_order_as_cores_free_up() {
         let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
         let mut sizes = crate::sizes::Sizes::default();

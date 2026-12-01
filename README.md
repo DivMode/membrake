@@ -466,16 +466,16 @@ under freeze-tier pressure, the cap returns to the last 15 s average of counted
 memory in use, bounded by the tight line. A session, used for display, is the
 nearest agent ancestor of the client or its parent process.
 
-Profiles use the label together with the command signature. The signature is
-the program name and up to two plain arguments, with directories stripped.
-The daemon retains the largest memory peak and per-interval CPU peak from its
-five most recent observations, plus the longest successful runtime. CPU peaks
-use the elapsed time between counter measurements and are capped at the
-machine's logical core count. For a command that ends between samples, the
-client sends its child's CPU time,
-maximum RSS and elapsed time in `DONE`, using `wait4`. Up to 1000 profiles
-live in `sizes.tsv`. A labeled command uses its legacy command-signature
-profile until it learns a profile of its own.
+The daemon learns a shared profile for each command signature and a separate
+profile for each label and command signature pair. A labeled job uses its own
+profile when available and otherwise uses the shared command profile. The
+signature is the program name and up to two plain arguments, with directories
+stripped. For each profile, the daemon retains the largest memory peak and
+per-interval CPU peak from its five most recent observations, plus the longest
+successful runtime. CPU peaks use the elapsed time between counter measurements
+and are capped at the machine's logical core count. For a command that ends
+between samples, the client sends its child's CPU time, maximum RSS and elapsed
+time in `DONE`, using `wait4`. Up to 1000 profiles live in `sizes.tsv`.
 
 Each footprint sample sums the admitted command's own process group and live
 descendants in other groups. A group that is the root of another running

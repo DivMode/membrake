@@ -2318,10 +2318,12 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_is_learned_even_if_the_child_was_reaped_before_started_arrived() {
+    fn a_labeled_completion_is_learned_under_both_keys_even_if_the_child_was_reaped() {
         let (mut broker, socket, dir) = broker("reaped-before-started", false);
         let mut time = 0.0;
-        let mut client = go(&mut broker, &mut time, &socket, "short command");
+        let argv = ["/usr/bin/true".into()];
+        let signature = wire::signature(&argv, Some("tests"));
+        let mut client = go(&mut broker, &mut time, &socket, &signature);
         let mut child = Command::new("/usr/bin/true")
             .process_group(0)
             .spawn()
@@ -2330,11 +2332,18 @@ mod tests {
         assert!(child.wait().unwrap().success());
         client.send(&format!("STARTED\t{pgid}\nDONE\t0\t10\t8000000\t4096\n"));
         assert!(client.hung_up());
-        let demand = lock(&broker.core).sizes.demand("short command");
-        assert_eq!(
-            (demand.bytes, demand.millicores, demand.runtime_ms),
-            (Some(4096), Some(800), Some(10))
-        );
+        {
+            let core = lock(&broker.core);
+            assert_eq!(core.sizes.len(), 2);
+            for key in [signature, wire::command_signature(&argv)] {
+                let demand = core.sizes.demand(&key);
+                assert_eq!(
+                    (demand.bytes, demand.millicores, demand.runtime_ms),
+                    (Some(4096), Some(800), Some(10)),
+                    "{key}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

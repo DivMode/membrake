@@ -1,6 +1,6 @@
 //! What each kind of command turned out to need: peak memory and CPU demand per command
-//! signature (see `wire::signature`), so the queue can admit the next `bun run test` knowing
-//! how big the last ones were.
+//! signature, with separate profiles for labeled runs (see `wire::signature`), so the queue
+//! can admit the next `bun run test` knowing how big the last ones were.
 //!
 //! The maximum memory and CPU peaks from the five most recent observations are retained.
 //! The table also keeps the longest successful runtime for backfill estimates.
@@ -179,6 +179,21 @@ impl Sizes {
         if (peak == 0 && millicores.is_none() && runtime_ms.is_none()) || signature.is_empty() {
             return;
         }
+        self.record_key(signature, peak, millicores, runtime_ms);
+        if let Some(command) = crate::wire::legacy_signature(signature) {
+            self.record_key(command, peak, millicores, runtime_ms);
+        }
+        // Refresh both keys before choosing an entry to evict.
+        self.evict();
+    }
+
+    fn record_key(
+        &mut self,
+        signature: &str,
+        peak: u64,
+        millicores: Option<u32>,
+        runtime_ms: Option<u64>,
+    ) {
         self.clock += 1;
         let stamp = self.clock;
         match self.entries.get_mut(signature) {
@@ -204,7 +219,6 @@ impl Sizes {
                         stamp,
                     },
                 );
-                self.evict();
             }
         }
     }
@@ -262,16 +276,24 @@ mod tests {
     }
 
     #[test]
-    fn review3_a_labeled_request_uses_legacy_command_data_until_it_has_its_own() {
+    fn a_labeled_request_can_use_an_older_command_profile() {
         let (mut sizes, skipped) = Sizes::parse("cargo build\t21474836480\t1\t8000\n");
         assert_eq!(skipped, 0);
         let argv = ["cargo".into(), "build".into()];
         let key = crate::wire::signature(&argv, Some("my build"));
         assert_eq!(sizes.get(&key), Some(20 * GIB));
         assert_eq!(sizes.demand(&key).millicores, Some(8000));
-        sizes.record(&key, 24 * GIB);
+        sizes.record_usage(&key, 24 * GIB, Some(3000), None);
         assert_eq!(sizes.get(&key), Some(24 * GIB));
-        assert_eq!(sizes.get("cargo build"), Some(20 * GIB));
+        assert_eq!(sizes.demand(&key).millicores, Some(3000));
+        assert_eq!(sizes.get("cargo build"), Some(24 * GIB));
+        assert_eq!(sizes.demand("cargo build").millicores, Some(8000));
+
+        let (again, skipped) = Sizes::parse(&sizes.render());
+        assert_eq!(skipped, 0);
+        assert_eq!(again.len(), 2);
+        assert_eq!(again.demand(&key).millicores, Some(3000));
+        assert_eq!(again.demand("cargo build").millicores, Some(8000));
     }
 
     /// 1000 signatures are kept, the ones used longest ago dropped first, and a signature
@@ -282,12 +304,13 @@ mod tests {
         for n in 0..MAX_SIGNATURES {
             sizes.record(&format!("cmd {n}"), GIB);
         }
-        sizes.record("cmd 0", GIB); // used again: no longer the oldest
-        sizes.record("one more", GIB);
+        let labeled = crate::wire::signature(&["cmd".into(), "0".into()], Some("one more"));
+        sizes.record(&labeled, 2 * GIB);
         assert_eq!(sizes.len(), MAX_SIGNATURES);
-        assert!(sizes.get("cmd 0").is_some(), "recently used, kept");
+        assert!(sizes.get("cmd 2").is_some(), "only one new key was added");
+        assert_eq!(sizes.get("cmd 0"), Some(2 * GIB), "recently used, kept");
         assert!(sizes.get("cmd 1").is_none(), "least recently used, dropped");
-        assert!(sizes.get("one more").is_some());
+        assert!(sizes.entries.contains_key(&labeled));
     }
 
     /// The file keeps the order of use, a damaged line costs only itself, and a table
