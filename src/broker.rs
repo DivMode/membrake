@@ -150,15 +150,10 @@ impl Core {
         let released = self.sched.release(id)?;
         let table = match &released {
             Released::Running(r) => {
-                // A failed first run gives the next sibling a turn to establish the profile.
-                if exit.is_some_and(|code| code != 0)
-                    && !self.sizes.demand(&r.signature).has_profile()
-                {
-                    return Some((released, None));
-                }
-                let completion = completion.filter(|_| exit == Some(0));
-                let cpu = if exit == Some(0) {
-                    r.measured_cpu().or_else(|| {
+                let peak = r.peak.max(completion.map_or(0, |stats| stats.peak_bytes));
+                let complete = exit == Some(0) && completion.is_some_and(|stats| stats.completed);
+                let changed = if complete {
+                    let cpu = r.measured_cpu().or_else(|| {
                         completion.map(|stats| {
                             let machine =
                                 std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
@@ -166,17 +161,17 @@ impl Core {
                                 stats.cpu_ns.div_ceil(stats.elapsed_ms.saturating_mul(1000));
                             cores.min(u64::from(machine) * 1000) as u32
                         })
-                    })
+                    });
+                    let runtime = completion.map(|stats| stats.elapsed_ms);
+                    if peak == 0 && cpu.is_none() && runtime.is_none() {
+                        return Some((released, None));
+                    }
+                    Arc::make_mut(&mut self.sizes).record_usage(&r.signature, peak, cpu, runtime);
+                    true
                 } else {
-                    None
+                    peak > 0 && Arc::make_mut(&mut self.sizes).raise_peak(&r.signature, peak)
                 };
-                let peak = r.peak.max(completion.map_or(0, |stats| stats.peak_bytes));
-                let runtime = completion.map(|stats| stats.elapsed_ms);
-                if peak == 0 && cpu.is_none() && runtime.is_none() {
-                    return Some((released, None));
-                }
-                Arc::make_mut(&mut self.sizes).record_usage(&r.signature, peak, cpu, runtime);
-                (!self.dry_run).then(|| Arc::clone(&self.sizes))
+                (changed && !self.dry_run).then(|| Arc::clone(&self.sizes))
             }
             Released::Waiting(_) => None,
         };
@@ -1307,6 +1302,11 @@ impl Ctx<'_> {
                     Some(agent) => jobs::session_of(agent, conn.peer.pid),
                     None => conn.peer.pid,
                 };
+                let signature = if first_attempt_us.is_none() {
+                    wire::legacy_request_key(&label, signature)
+                } else {
+                    signature
+                };
                 let label = if label.is_empty() {
                     signature.clone()
                 } else {
@@ -1647,7 +1647,7 @@ mod tests {
         }
 
         fn request(&mut self, label: &str) {
-            self.send(&format!("REQUEST\tv1\t{label}\tsig\n"));
+            self.send(&format!("REQUEST\tv1\t{label}\tsig\t0\n"));
         }
 
         /// The next line, if one comes within `wait`; None if the daemon hung up first.
@@ -1855,7 +1855,7 @@ mod tests {
             })
             .collect();
         let mut other = Client::connect(&socket);
-        other.send("REQUEST\tv1\tother\tother-signature\n");
+        other.send("REQUEST\tv1\tother\tother-signature\t0\n");
         assert!(other.next().starts_with("QUEUED\t"));
 
         broker.tick(&reading(signals::uptime(), 80), false, false);
@@ -1874,7 +1874,7 @@ mod tests {
         assert!(siblings[1].next().ends_with("\tbehind\tmeasuring"));
 
         let peak = crate::queue::GIB;
-        siblings[0].send(&format!("DONE\t0\t5\t1000000\t{peak}\n"));
+        siblings[0].send(&format!("DONE\t0\t5\t1000000\t{peak}\tcomplete\n"));
         for client in &mut siblings[1..] {
             loop {
                 let reply = client.next();
@@ -2202,7 +2202,7 @@ mod tests {
     /// the go-ahead.
     fn go(broker: &mut Broker, time: &mut f64, socket: &Path, signature: &str) -> Client {
         let mut client = Client::connect(socket);
-        client.send(&format!("REQUEST\tv1\ttests\t{signature}\n"));
+        client.send(&format!("REQUEST\tv1\ttests\t{signature}\t0\n"));
         tick_until(broker, time, 80, || {
             client.line(Duration::from_millis(20)).as_deref() == Some("GO")
         });
@@ -2297,7 +2297,7 @@ mod tests {
         };
         drop(input); // EOF lets the worker and then the admitted shell exit.
         assert!(command.wait().unwrap().success());
-        client.send("DONE\t0\n");
+        client.send("DONE\t0\t1\t0\t0\tcomplete\n");
         assert!(client.hung_up());
         let learned = lock(&core).sizes.demand("job control").bytes;
         assert!(leader_bytes > 0 && worker_bytes > 0);
@@ -2318,23 +2318,148 @@ mod tests {
     }
 
     #[test]
-    fn a_completion_is_learned_even_if_the_child_was_reaped_before_started_arrived() {
+    fn a_labeled_completion_is_learned_under_both_keys_even_if_the_child_was_reaped() {
         let (mut broker, socket, dir) = broker("reaped-before-started", false);
         let mut time = 0.0;
-        let mut client = go(&mut broker, &mut time, &socket, "short command");
+        let argv = ["/usr/bin/true".into()];
+        let signature = wire::signature(&argv, Some("repo: tests"));
+        let mut client = go(&mut broker, &mut time, &socket, &signature);
         let mut child = Command::new("/usr/bin/true")
             .process_group(0)
             .spawn()
             .unwrap();
         let pgid = child.id();
         assert!(child.wait().unwrap().success());
-        client.send(&format!("STARTED\t{pgid}\nDONE\t0\t10\t8000000\t4096\n"));
+        client.send(&format!(
+            "STARTED\t{pgid}\nDONE\t0\t10\t8000000\t4096\tcomplete\n"
+        ));
         assert!(client.hung_up());
-        let demand = lock(&broker.core).sizes.demand("short command");
-        assert_eq!(
-            (demand.bytes, demand.millicores, demand.runtime_ms),
-            (Some(4096), Some(800), Some(10))
-        );
+        {
+            let core = lock(&broker.core);
+            assert_eq!(core.sizes.len(), 2);
+            for key in [signature, wire::signature(&argv, Some("repo: retry"))] {
+                let demand = core.sizes.demand(&key);
+                assert_eq!(
+                    (demand.bytes, demand.millicores, demand.runtime_ms),
+                    (Some(4096), Some(800), Some(10)),
+                    "{key}"
+                );
+            }
+            assert!(
+                !core
+                    .sizes
+                    .demand(&wire::command_signature(&argv))
+                    .has_profile()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_legacy_client_label_only_raises_existing_label_and_repository_peaks() {
+        let (mut broker, socket, dir) = broker("legacy-labeled-client", false);
+        let mut time = 0.0;
+        let core = Arc::clone(&broker.core);
+        let mut finish = || {
+            let mut client = Client::connect(&socket);
+            client.send("REQUEST\tv1\trepo: check\tsleep 300\n");
+            tick_until(&mut broker, &mut time, 80, || {
+                client.line(Duration::from_millis(20)).as_deref() == Some("GO")
+            });
+            let command = Sleeping::spawn();
+            client.send(&format!("STARTED\t{}\n", command.pgid()));
+            tick_until(&mut broker, &mut time, 80, || {
+                lock(&core).sched.running()[0].peak > 0
+            });
+            let peak = lock(&core).sched.running()[0].peak;
+            client.send("DONE\t0\n");
+            assert!(client.hung_up());
+            peak
+        };
+        let argv = ["sleep".into(), "300".into()];
+        finish();
+        assert!(lock(&core).sizes.is_empty());
+        let key = wire::signature(&argv, Some("repo: check"));
+        Arc::make_mut(&mut lock(&core).sizes).record(&key, 1);
+        let peak = finish();
+        let core = lock(&core);
+        for label in ["repo: check", "repo: retry"] {
+            assert_eq!(
+                core.sizes.get(&wire::signature(&argv, Some(label))),
+                Some(peak)
+            );
+        }
+        assert_eq!(core.sizes.get("sleep 300"), None);
+        drop(core);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_runs_only_raise_existing_memory_estimates_without_aging_samples() {
+        let (mut broker, socket, dir) = broker("incomplete-peaks", false);
+        let mut time = 0.0;
+        let argv = ["bun".into(), "run".into(), "check".into()];
+        let key = wire::signature(&argv, Some("repo: check"));
+        let sibling = wire::signature(&argv, Some("repo: retry"));
+        let cold = wire::signature(&argv, Some("other: check"));
+        let core = Arc::clone(&broker.core);
+        let before = {
+            let mut core = lock(&core);
+            let sizes = Arc::make_mut(&mut core.sizes);
+            for peak in [8192, 2048, 3072, 4096, 5120] {
+                sizes.record_usage(&key, peak, Some(800), Some(20));
+            }
+            sizes.render()
+        };
+        for done in [
+            "DONE\t124\t1\t1\t1024\n",
+            "DONE\t137\t1\t1\t1024\n",
+            "DONE\t130\t1\t1\t1024\n",
+            "DONE\t1\t1\t1\t1024\tcomplete\n",
+            "DONE\t0\t1\t1\t1024\n",
+            "DONE\t0\n",
+        ] {
+            let mut client = go(&mut broker, &mut time, &socket, &key);
+            {
+                let mut core = lock(&core);
+                let id = core.sched.running()[0].id;
+                core.sched.observe(id, 1024, time);
+            }
+            client.send(done);
+            assert!(client.hung_up());
+        }
+        let mut client = go(&mut broker, &mut time, &socket, &cold);
+        client.send("DONE\t124\t30\t200000000\t16384\n");
+        assert!(client.hung_up());
+        assert_eq!(lock(&core).sizes.render(), before);
+
+        let mut client = go(&mut broker, &mut time, &socket, &key);
+        client.send("DONE\t137\t30\t200000000\t16384\n");
+        assert!(client.hung_up());
+        {
+            let core = lock(&core);
+            for key in [&key, &sibling] {
+                let demand = core.sizes.demand(key);
+                assert_eq!(
+                    (demand.bytes, demand.millicores, demand.runtime_ms),
+                    (Some(16384), Some(800), Some(20)),
+                );
+            }
+            assert_eq!(core.sizes.len(), 2);
+            for row in core.sizes.render().lines() {
+                assert_eq!(row.split('\t').nth(5), Some("8192,2048,3072,4096,5120"));
+            }
+        }
+
+        let mut client = go(&mut broker, &mut time, &socket, &sibling);
+        client.send("DONE\t124\t30\t200000000\t32768\n");
+        assert!(client.hung_up());
+        {
+            let core = lock(&core);
+            assert_eq!(core.sizes.len(), 2);
+            assert_eq!(core.sizes.get(&key), Some(16384));
+            assert_eq!(core.sizes.get(&sibling), Some(32768));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2415,13 +2540,12 @@ mod tests {
         assert_eq!(file.running.len(), 1, "only the one that was accepted");
         client.send(&format!("STARTED\t{}\n", command.pgid()));
         assert_eq!(client.next(), "ERROR\ta connection starts once");
-        // What the accepted command used is learned; about the groups that were refused,
-        // nothing is.
+        // The second STARTED closes the connection. That leaves even the measured job cold.
         let core = Arc::clone(&broker.core);
         tick_until(&mut broker, &mut time, 80, || {
-            lock(&core).sizes.get("real").is_some()
+            lock(&core).sched.running().is_empty()
         });
-        assert!(lock(&core).sizes.get("lie").is_none());
+        assert!(lock(&core).sizes.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2441,7 +2565,7 @@ mod tests {
         tick_until(&mut broker, &mut time, 80, || {
             lock(&core).sched.running()[0].measured_cpu().is_some()
         });
-        honest.send("DONE\t0\n");
+        honest.send("DONE\t0\t1\t0\t0\tcomplete\n");
         tick_until(&mut broker, &mut time, 80, || {
             let demand = lock(&core).sizes.demand("sig");
             demand.bytes.is_some() && demand.millicores.is_some()
@@ -2781,7 +2905,7 @@ mod tests {
         status_until(&mut broker, &mut time, &dir, 80, |f| {
             f.running.first().is_some_and(|r| r.peak > 0)
         });
-        first.send("DONE\t0\n");
+        first.send("DONE\t0\t1\t0\t0\tcomplete\n");
         let core = Arc::clone(&broker.core);
         tick_until(&mut broker, &mut time, 80, || {
             lock(&core).sizes.get("sig").is_some()

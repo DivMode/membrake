@@ -4,7 +4,7 @@
 //! ```text
 //! client -> daemon   REQUEST  v1  <label>  <signature>  [first-attempt unix micros]
 //!                    STARTED  <pgid>
-//!                    DONE     <exit code>  [elapsed ms, cpu ns, peak bytes]
+//!                    DONE     <exit code>  [elapsed ms, cpu ns, peak bytes, [complete]]
 //! daemon -> client   QUEUED   <position>  <need in bytes>  <reason>  (whenever any changes, and
 //!                                                             at least every `KEEP_ALIVE`)
 //!                    GO
@@ -104,18 +104,59 @@ pub fn signature(argv: &[OsString], label: Option<&str>) -> String {
     if label.is_empty() {
         command
     } else {
-        format!("#{}:{label}{command}", label.len())
+        labeled_key(&label, &command)
+    }
+}
+
+fn labeled_key(label: &str, command: &str) -> String {
+    format!("#{}:{label}{command}", label.len())
+}
+
+/// Before requests carried timestamps, a client could send a label alongside a bare
+/// signature. An unlabeled client sent the signature itself as the display label.
+pub(crate) fn legacy_request_key(label: &str, signature: String) -> String {
+    if label.is_empty()
+        || label == signature
+        || signature.is_empty()
+        || signature.len() > MAX_LABEL
+        || legacy_signature(&signature).is_some()
+    {
+        signature
+    } else {
+        labeled_key(label, &signature)
     }
 }
 
 /// The command-signature portion of a labeled key, for reading pre-upgrade profiles.
 pub(crate) fn legacy_signature(signature: &str) -> Option<&str> {
+    labeled_signature(signature).map(|(_, command)| command)
+}
+
+/// A command history shared by labels with the same repository prefix. Format it into
+/// the caller's buffer so looking up a waiting job needn't allocate.
+pub(crate) fn repository_signature<'a>(signature: &str, buffer: &'a mut [u8]) -> Option<&'a str> {
+    use std::io::Write as _;
+    let (label, command) = labeled_signature(signature)?;
+    // A question mark can be a sanitization replacement. Sharing could join two repositories.
+    let (repo, _) = label
+        .split_once(": ")
+        .filter(|(repo, _)| !repo.is_empty() && !repo.contains('?'))?;
+    // Wire keys are trimmed. A leading space reserves this namespace for sizes.tsv.
+    let len = buffer.len();
+    let mut rest = &mut *buffer;
+    write!(rest, " #{}:{repo}{command}", repo.len()).ok()?;
+    let written = len - rest.len();
+    std::str::from_utf8(&buffer[..written]).ok()
+}
+
+fn labeled_signature(signature: &str) -> Option<(&str, &str)> {
     let (length, parts) = signature.strip_prefix('#')?.split_once(':')?;
     let length: usize = length.parse().ok()?;
     if !(1..=MAX_LABEL).contains(&length) {
         return None;
     }
-    parts.get(length..).filter(|command| !command.is_empty())
+    let (label, command) = parts.split_at_checked(length)?;
+    (!command.is_empty()).then_some((label, command))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +164,7 @@ pub struct Completion {
     pub elapsed_ms: u64,
     pub cpu_ns: u64,
     pub peak_bytes: u64,
+    pub completed: bool,
 }
 
 /// Removes and returns the first complete line of `buf`, without its newline.
@@ -168,8 +210,11 @@ impl Message {
             Message::Started(pgid) => format!("STARTED\t{pgid}\n"),
             Message::Done(code, None) => format!("DONE\t{code}\n"),
             Message::Done(code, Some(stats)) => format!(
-                "DONE\t{code}\t{}\t{}\t{}\n",
-                stats.elapsed_ms, stats.cpu_ns, stats.peak_bytes
+                "DONE\t{code}\t{}\t{}\t{}{}\n",
+                stats.elapsed_ms,
+                stats.cpu_ns,
+                stats.peak_bytes,
+                if stats.completed { "\tcomplete" } else { "" }
             ),
         }
     }
@@ -210,6 +255,7 @@ impl Message {
                         elapsed_ms: value(Some(elapsed))?.max(1),
                         cpu_ns: value(fields.next())?,
                         peak_bytes: value(fields.next())?,
+                        completed: fields.next() == Some("complete"),
                     })
                 } else {
                     None
@@ -389,6 +435,16 @@ mod tests {
                     elapsed_ms: 5,
                     cpu_ns: 2_000_000,
                     peak_bytes: 4096,
+                    completed: false,
+                }),
+            ),
+            Message::Done(
+                0,
+                Some(Completion {
+                    elapsed_ms: 5,
+                    cpu_ns: 2_000_000,
+                    peak_bytes: 4096,
+                    completed: true,
                 }),
             ),
         ] {

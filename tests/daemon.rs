@@ -2091,7 +2091,7 @@ fn queue_a_simulated_daemon_admits_and_completes_500_concurrent_clients() {
             }
         });
         let mut stream = stream.unwrap();
-        writeln!(stream, "REQUEST\tv1\tburst-{i}\tburst").unwrap();
+        writeln!(stream, "REQUEST\tv1\tburst-{i}\tburst\t0").unwrap();
         stream.set_nonblocking(true).unwrap();
         clients.push((stream, Vec::new(), false, false, false));
     }
@@ -2123,7 +2123,9 @@ fn queue_a_simulated_daemon_admits_and_completes_500_concurrent_clients() {
                         *went = true;
                         // As `membrake exec` reports it: exit code, elapsed ms, CPU ns and
                         // peak bytes, so the burst's command is learned as small after one run.
-                        stream.write_all(b"DONE\t0\t5\t1000000\t1048576\n").unwrap();
+                        stream
+                            .write_all(b"DONE\t0\t5\t1000000\t1048576\tcomplete\n")
+                            .unwrap();
                     }
                     _ => panic!("client {i}: {line}"),
                 }
@@ -2308,7 +2310,9 @@ fn queue_a_waiting_client_is_kept_alive_through_a_tight_spell_longer_than_its_si
     listener
         .set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
-    listener.write_all(b"REQUEST\tv1\tlistener\tsig\n").unwrap();
+    listener
+        .write_all(b"REQUEST\tv1\tlistener\tsig\t0\n")
+        .unwrap();
     // The real client asks second, and says so once it has waited long enough to say anything.
     let ran = marker_file(&dir, "ran");
     let mut client = Client::spawn_with(&dir, "c", &socket, &[], &["touch", &ran], false, SHORT);
@@ -3613,6 +3617,38 @@ fn exec_stops_what_an_interrupted_command_left_running() {
         ),
         "{}",
         client.said()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exec_reports_an_interruption_even_if_the_command_catches_it_and_exits_zero() {
+    let dir = scratch("interrupt-done");
+    let socket = queue_socket("interrupt-done");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let _live = mark_listener_alive(&socket);
+    let command = marker_file(&dir, "command.sh");
+    let ready = marker_file(&dir, "ready");
+    fs::write(
+        &command,
+        "trap 'exit 0' TERM\nprintf '%s\\n' \"$$\" > \"$1\"\nsleep 20\nexit 1\n",
+    )
+    .unwrap();
+    let mut client = Client::spawn(&dir, "c", &socket, &[], &["/bin/sh", &command, &ready]);
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.write_all(b"GO\n").unwrap();
+    let _leader = Left::read(&ready);
+    // SAFETY: this is the child this test started and has yet to reap.
+    assert_eq!(unsafe { libc::kill(client.pid(), libc::SIGTERM) }, 0);
+    assert_eq!(client.code(), Some(0), "{}", client.said());
+    let mut messages = String::new();
+    stream.read_to_string(&mut messages).unwrap();
+    assert!(
+        messages.lines().any(|line| matches!(
+            membrake::wire::Message::parse(line),
+            Ok(membrake::wire::Message::Done(0, Some(stats))) if !stats.completed
+        )),
+        "{messages}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

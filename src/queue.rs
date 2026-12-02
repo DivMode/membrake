@@ -1576,6 +1576,57 @@ mod tests {
     }
 
     #[test]
+    fn labeled_jobs_share_command_history_only_within_their_repository() {
+        let argv = ["bun".into(), "run".into(), "check".into()];
+        let first = crate::wire::signature(&argv, Some("repo-x: first"));
+        let repeated = crate::wire::signature(&argv, Some("repo-x: repeat"));
+        let unscoped = crate::wire::signature(&argv, Some("scratch check"));
+        let sanitized = crate::wire::signature(&argv, Some("café: first"));
+        let mut sizes = crate::sizes::Sizes::default();
+        sizes.record_usage(&first, 2 * GIB, Some(6000), None);
+        sizes.record_usage(&repeated, GIB, Some(3000), None);
+        sizes.record_usage(&unscoped, 3 * GIB, Some(4000), None);
+        sizes.record_usage(&sanitized, 2 * GIB, Some(6000), None);
+        assert_eq!(
+            sizes.len(),
+            5,
+            "four labeled profiles and one shared profile"
+        );
+        let learned = |signature: &str| sizes.demand(signature);
+
+        for (label, expected) in [
+            (Some("repo-x: new"), Some((5 * GIB / 2, 6000))),
+            (Some("repo-x: repeat"), Some((5 * GIB / 4, 3000))),
+            (Some("repo-y: new"), None),
+            (Some("scratch check"), Some((15 * GIB / 4, 4000))),
+            (Some("other scratch check"), None),
+            (Some("cafè: new"), None),
+            (None, None),
+        ] {
+            let mut q = Scheduler::with_cpu_budget(24_000);
+            let signature = crate::wire::signature(&argv, label);
+            let id = q.enqueue(1, label.unwrap_or("bun run check").into(), signature, 0.0);
+            assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
+            if let Some((reserved, cpu)) = expected {
+                assert_eq!(
+                    (q.reserved(), q.cpu_committed()),
+                    (reserved, cpu),
+                    "{label:?}"
+                );
+            } else {
+                assert!(q.running()[0].cold, "{label:?}");
+            }
+        }
+
+        let bare = crate::wire::signature(&argv, None);
+        sizes.record_usage(&bare, 6 * GIB, Some(5000), None);
+        let mut q = Scheduler::with_cpu_budget(24_000);
+        let id = q.enqueue(1, bare.clone(), bare, 0.0);
+        assert_eq!(step(&mut q, &calm(0.0), &|key| sizes.demand(key)), Some(id));
+        assert_eq!((q.reserved(), q.cpu_committed()), (15 * GIB / 2, 5000));
+    }
+
+    #[test]
     fn cpu_heavy_jobs_wait_and_start_in_arrival_order_as_cores_free_up() {
         let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
         let mut sizes = crate::sizes::Sizes::default();
