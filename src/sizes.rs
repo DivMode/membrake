@@ -2,9 +2,11 @@
 //! signature, with separate profiles for labeled runs (see `wire::signature`), so the queue
 //! can admit the next `bun run test` knowing how big the last ones were.
 //!
-//! The maximum memory and CPU peaks from the five most recent observations are retained.
+//! The maximum memory and CPU peaks from the five most recent successful observations are retained.
+//! An incomplete run can raise an existing memory peak without aging the samples.
 //! The table also keeps the longest successful runtime for backfill estimates.
 
+use crate::wire::{self, MAX_SIGNATURE};
 use std::collections::HashMap;
 
 /// Signatures kept; past this the least recently used is dropped.
@@ -70,11 +72,21 @@ impl Demand {
 #[derive(Clone)]
 struct Entry {
     memory: Peaks<u64>,
+    /// A higher peak from an incomplete run, and how many successful samples can still replace it.
+    raised_peak: Option<(u64, usize)>,
     seen: u32,
     cpu: Peaks<u32>,
     runtime_ms: Option<u64>,
     /// When it was last observed, as a count of the observations since the table began.
     stamp: u64,
+}
+
+impl Entry {
+    fn memory_peak(&self) -> Option<u64> {
+        self.memory
+            .max()
+            .max(self.raised_peak.map(|(peak, _)| peak))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -91,25 +103,33 @@ impl Sizes {
         let mut skipped = 0;
         for line in text.lines().filter(|l| !l.is_empty()) {
             let mut f = line.split('\t');
-            let entry = (|| {
-                let signature = f.next().filter(|s| !s.is_empty())?;
-                let peak = f.next()?.parse::<u64>().ok()?;
-                let seen = f.next()?.parse::<u32>().ok()?;
-                let millicores = f.next().and_then(|v| v.parse().ok());
-                let runtime_ms = f.next().and_then(|v| v.parse().ok()).filter(|&ms| ms > 0);
-                let memory = Peaks::load((peak > 0).then_some(peak), f.next());
-                let cpu = Peaks::load(millicores, f.next());
-                (memory.max().is_some() || cpu.max().is_some() || runtime_ms.is_some())
-                    .then_some((signature, memory, seen, cpu, runtime_ms))
-            })();
+            let entry =
+                (|| {
+                    let signature = f.next().filter(|s| !s.is_empty())?;
+                    let peak = f.next()?.parse::<u64>().ok()?;
+                    let seen = f.next()?.parse::<u32>().ok()?;
+                    let millicores = f.next().and_then(|v| v.parse().ok());
+                    let runtime_ms = f.next().and_then(|v| v.parse().ok()).filter(|&ms| ms > 0);
+                    let memory = Peaks::load((peak > 0).then_some(peak), f.next());
+                    let cpu = Peaks::load(millicores, f.next());
+                    let raised_peak = f.next().and_then(|field| {
+                        let (peak, remaining) = field.split_once(',')?;
+                        let peak = peak.parse::<u64>().ok()?;
+                        let remaining = remaining.parse::<usize>().ok()?;
+                        (peak > 0 && (1..=RECENT).contains(&remaining)).then_some((peak, remaining))
+                    });
+                    (memory.max().is_some() || cpu.max().is_some() || runtime_ms.is_some())
+                        .then_some((signature, memory, raised_peak, seen, cpu, runtime_ms))
+                })();
             match entry {
-                Some((signature, memory, seen, cpu, runtime_ms)) => {
+                Some((signature, memory, raised_peak, seen, cpu, runtime_ms)) => {
                     sizes.clock += 1;
                     let stamp = sizes.clock;
                     sizes.entries.insert(
                         signature.to_string(),
                         Entry {
                             memory,
+                            raised_peak,
                             seen,
                             cpu,
                             runtime_ms,
@@ -131,7 +151,7 @@ impl Sizes {
         rows.into_iter()
             .map(|(s, e)| {
                 use std::fmt::Write as _;
-                let mut line = format!("{s}\t{}\t{}\t", e.memory.max().unwrap_or(0), e.seen);
+                let mut line = format!("{s}\t{}\t{}\t", e.memory_peak().unwrap_or(0), e.seen);
                 if let Some(cpu) = e.cpu.max() {
                     let _ = write!(line, "{cpu}");
                 }
@@ -141,6 +161,9 @@ impl Sizes {
                 }
                 e.memory.append(&mut line);
                 e.cpu.append(&mut line);
+                if let Some((peak, remaining)) = e.raised_peak {
+                    let _ = write!(line, "\t{peak},{remaining}");
+                }
                 line.push('\n');
                 line
             })
@@ -155,9 +178,14 @@ impl Sizes {
     pub fn demand(&self, signature: &str) -> Demand {
         self.entries
             .get(signature)
-            .or_else(|| self.entries.get(crate::wire::legacy_signature(signature)?))
+            .or_else(|| {
+                let mut buffer = [0; MAX_SIGNATURE];
+                self.entries
+                    .get(wire::repository_signature(signature, &mut buffer)?)
+            })
+            .or_else(|| self.entries.get(wire::legacy_signature(signature)?))
             .map_or(Demand::default(), |e| Demand {
-                bytes: e.memory.max(),
+                bytes: e.memory_peak(),
                 millicores: e.cpu.max(),
                 runtime_ms: e.runtime_ms,
             })
@@ -180,11 +208,31 @@ impl Sizes {
             return;
         }
         self.record_key(signature, peak, millicores, runtime_ms);
-        if let Some(command) = crate::wire::legacy_signature(signature) {
-            self.record_key(command, peak, millicores, runtime_ms);
+        let mut buffer = [0; MAX_SIGNATURE];
+        if let Some(shared) = wire::repository_signature(signature, &mut buffer) {
+            self.record_key(shared, peak, millicores, runtime_ms);
         }
         // Refresh both keys before choosing an entry to evict.
         self.evict();
+    }
+
+    /// An incomplete run can only raise an existing peak. Keep it outside the successful
+    /// sample window so only later successful runs can age either estimate out.
+    pub(crate) fn raise_peak(&mut self, signature: &str, peak: u64) -> bool {
+        let mut buffer = [0; MAX_SIGNATURE];
+        let shared = wire::repository_signature(signature, &mut buffer);
+        let mut changed = false;
+        for key in std::iter::once(signature).chain(shared) {
+            if let Some(entry) = self.entries.get_mut(key)
+                && entry.memory_peak().is_some_and(|previous| peak > previous)
+            {
+                entry.raised_peak = Some((peak, RECENT));
+                self.clock += 1;
+                entry.stamp = self.clock;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn record_key(
@@ -200,6 +248,9 @@ impl Sizes {
             Some(e) => {
                 if peak > 0 {
                     e.memory.record(peak);
+                    e.raised_peak = e.raised_peak.and_then(|(peak, remaining)| {
+                        (remaining > 1).then_some((peak, remaining - 1))
+                    });
                 }
                 if let Some(cpu) = millicores {
                     e.cpu.record(cpu);
@@ -213,6 +264,7 @@ impl Sizes {
                     signature.to_string(),
                     Entry {
                         memory: Peaks::load((peak > 0).then_some(peak), None),
+                        raised_peak: None,
                         seen: 1,
                         cpu: Peaks::load(millicores, None),
                         runtime_ms,
@@ -276,23 +328,47 @@ mod tests {
     }
 
     #[test]
-    fn a_labeled_request_can_use_an_older_command_profile() {
+    fn a_raised_peak_survives_restart_and_only_successful_samples_age_it_out() {
+        let mut sizes = Sizes::default();
+        sizes.record("tsc", 20 * GIB);
+        assert!(sizes.raise_peak("tsc", 30 * GIB));
+        sizes.record("tsc", 10 * GIB);
+        let (mut sizes, skipped) = Sizes::parse(&sizes.render());
+        assert_eq!(skipped, 0);
+        for _ in 0..3 {
+            assert!(!sizes.raise_peak("tsc", 25 * GIB));
+            sizes.record("tsc", 10 * GIB);
+        }
+        assert_eq!(sizes.get("tsc"), Some(30 * GIB));
+        sizes.record("tsc", 10 * GIB);
+        assert_eq!(sizes.get("tsc"), Some(10 * GIB));
+    }
+
+    #[test]
+    fn repository_profiles_round_trip_and_older_command_profiles_still_load() {
         let (mut sizes, skipped) = Sizes::parse("cargo build\t21474836480\t1\t8000\n");
         assert_eq!(skipped, 0);
         let argv = ["cargo".into(), "build".into()];
-        let key = crate::wire::signature(&argv, Some("my build"));
-        assert_eq!(sizes.get(&key), Some(20 * GIB));
-        assert_eq!(sizes.demand(&key).millicores, Some(8000));
+        let key = crate::wire::signature(&argv, Some("repo: my build"));
+        let other = crate::wire::signature(&argv, Some("repo: other build"));
+        let unscoped = crate::wire::signature(&argv, Some("my build"));
+        for key in [&key, &other, &unscoped] {
+            assert_eq!(sizes.get(key), Some(20 * GIB));
+            assert_eq!(sizes.demand(key).millicores, Some(8000));
+        }
         sizes.record_usage(&key, 24 * GIB, Some(3000), None);
-        assert_eq!(sizes.get(&key), Some(24 * GIB));
-        assert_eq!(sizes.demand(&key).millicores, Some(3000));
-        assert_eq!(sizes.get("cargo build"), Some(24 * GIB));
-        assert_eq!(sizes.demand("cargo build").millicores, Some(8000));
 
-        let (again, skipped) = Sizes::parse(&sizes.render());
+        let text = sizes.render();
+        let (again, skipped) = Sizes::parse(&text);
         assert_eq!(skipped, 0);
-        assert_eq!(again.len(), 2);
-        assert_eq!(again.demand(&key).millicores, Some(3000));
+        assert_eq!(again.len(), 3);
+        assert_eq!(again.render(), text);
+        for key in [&key, &other] {
+            assert_eq!(again.get(key), Some(24 * GIB));
+            assert_eq!(again.demand(key).millicores, Some(3000));
+        }
+        assert_eq!(again.get(&unscoped), Some(20 * GIB));
+        assert_eq!(again.get("cargo build"), Some(20 * GIB));
         assert_eq!(again.demand("cargo build").millicores, Some(8000));
     }
 
@@ -304,13 +380,20 @@ mod tests {
         for n in 0..MAX_SIGNATURES {
             sizes.record(&format!("cmd {n}"), GIB);
         }
-        let labeled = crate::wire::signature(&["cmd".into(), "0".into()], Some("one more"));
+        let argv = ["cmd".into(), "0".into()];
+        let labeled = crate::wire::signature(&argv, Some("repo: one more"));
+        let sibling = crate::wire::signature(&argv, Some("repo: another"));
         sizes.record(&labeled, 2 * GIB);
         assert_eq!(sizes.len(), MAX_SIGNATURES);
-        assert!(sizes.get("cmd 2").is_some(), "only one new key was added");
-        assert_eq!(sizes.get("cmd 0"), Some(2 * GIB), "recently used, kept");
-        assert!(sizes.get("cmd 1").is_none(), "least recently used, dropped");
-        assert!(sizes.entries.contains_key(&labeled));
+        assert!(sizes.get("cmd 0").is_none());
+        assert!(sizes.get("cmd 1").is_none());
+        assert_eq!(sizes.get("cmd 2"), Some(GIB));
+        assert_eq!(sizes.get(&sibling), Some(2 * GIB));
+        sizes.record("cmd 2", GIB);
+        sizes.record("new", GIB);
+        assert_eq!(sizes.len(), MAX_SIGNATURES);
+        assert_eq!(sizes.get("cmd 2"), Some(GIB), "recently used, kept");
+        assert!(sizes.get("cmd 3").is_none(), "least recently used, dropped");
     }
 
     /// The file keeps the order of use, a damaged line costs only itself, and a table

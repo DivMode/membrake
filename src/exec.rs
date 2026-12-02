@@ -612,6 +612,7 @@ fn release(pid: i32, elapsed: Duration) -> (i32, Option<Completion>) {
             .clamp(1, u128::from(u64::MAX)) as u64,
         cpu_ns: ns(usage.ru_utime).saturating_add(ns(usage.ru_stime)),
         peak_bytes: usage.ru_maxrss.max(0) as u64,
+        completed: false,
     };
     let code = if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
@@ -887,6 +888,7 @@ fn run_command(
     // The broker's elapsed measurement includes stopped time.
     let elapsed = began.elapsed();
     let timed_out = matches!(outcome, Ok(None));
+    let exited = matches!(outcome, Ok(Some(false)));
     let held = match outcome {
         Ok(Some(signalled)) => reap(
             pid,
@@ -908,10 +910,13 @@ fn run_command(
         tell(&mut daemon, Message::Done(TIMED_OUT, None));
         return TIMED_OUT;
     }
-    let (code, stats) = release(pid, elapsed);
+    let (code, mut stats) = release(pid, elapsed);
     let code = if timed_out { TIMED_OUT } else { code };
     if let Some(before) = held {
         restore_signals(&before);
+    }
+    if let Some(stats) = stats.as_mut() {
+        stats.completed = exited && !FORWARDED.load(Ordering::SeqCst);
     }
     tell(&mut daemon, Message::Done(code, stats));
     code

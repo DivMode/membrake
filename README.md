@@ -423,8 +423,8 @@ conditions:
   the cold default and 125% of the largest peak observed among its running
   siblings.
   Other signatures can start or backfill when they fit. If the first command
-  fails, or its client disappears without any observed usage, the next
-  sibling can take its turn. Learned commands reserve 125% of their recent peak.
+  fails or its client disappears, the next sibling can take its turn. Learned
+  commands reserve 125% of their recent peak.
 - CPU budget defaults to 80% of logical cores, with a minimum of one core.
   `--cpu-headroom-percent` sets the budget as a share below the machine's core
   count. A request may start while running jobs commit fewer cores than the
@@ -466,16 +466,26 @@ under freeze-tier pressure, the cap returns to the last 15 s average of counted
 memory in use, bounded by the tight line. A session, used for display, is the
 nearest agent ancestor of the client or its parent process.
 
-The daemon learns a shared profile for each command signature and a separate
-profile for each label and command signature pair. A labeled job uses its own
-profile when available and otherwise uses the shared command profile. The
+The daemon learns a command profile for unlabeled jobs and a separate profile
+for each label and command signature pair. Labels of the form `repo: task`
+also teach a shared profile for that repository and command when the `: `
+separator is present in the retained 80-character label and the prefix has no
+`?` characters, which can represent characters replaced during sanitization.
+A labeled job looks up its own profile first, then its repository's profile if
+its label names one. The legacy lookup falls back to the bare command profile if neither is
+available, including for profiles from before labels were part of the key. The
 signature is the program name and up to two plain arguments, with directories
-stripped. For each profile, the daemon retains the largest memory peak and
-per-interval CPU peak from its five most recent observations, plus the longest
-successful runtime. CPU peaks use the elapsed time between counter measurements
-and are capped at the machine's logical core count. For a command that ends
-between samples, the client sends its child's CPU time, maximum RSS and elapsed
-time in `DONE`, using `wait4`. Up to 1000 profiles live in `sizes.tsv`.
+stripped.
+
+Each profile retains the largest memory and per-interval CPU peaks from its
+five most recent successful observations, plus the longest successful runtime.
+A run can only raise an existing memory estimate if it timed out, failed, was
+interrupted, or lacks an explicit clean completion. It leaves the sample window
+intact, and its higher peak ages out after five subsequent successful memory
+samples. CPU peaks use the elapsed time between counter measurements and are
+capped at the machine's logical core count. The client reports its child's CPU
+time, maximum RSS and elapsed time in `DONE`, using `wait4`. Up to 1000 profiles
+live in `sizes.tsv`.
 
 Each footprint sample sums the admitted command's own process group and live
 descendants in other groups. A group that is the root of another running

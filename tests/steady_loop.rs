@@ -266,7 +266,7 @@ fn steady_loop_with_the_queue_and_no_clients_does_not_allocate() {
 struct Client(Child);
 
 impl Client {
-    fn spawn(socket: &std::path::Path) -> Client {
+    fn spawn(socket: &std::path::Path, label: &str) -> Client {
         let mut exec = Command::new(env!("CARGO_BIN_EXE_membrake"));
         // These tests may themselves be running inside an admitted command.
         exec.env_remove("MEMBRAKE_ADMITTED");
@@ -274,7 +274,7 @@ impl Client {
             exec.arg("exec")
                 .arg("--socket")
                 .arg(socket)
-                .args(["--", "sleep", "300"])
+                .args(["--label", label, "--", "sleep", "300"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -324,6 +324,11 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
         Some(State::open(&state_dir).unwrap()),
         Recorder::open(&dir.join("log")).unwrap(),
     );
+    let mut sizes = membrake::sizes::Sizes::default();
+    let learned = membrake::wire::signature(&["sleep".into(), "300".into()], Some("repo: prior"));
+    let peak = 6 * membrake::queue::GIB;
+    sizes.record(&learned, peak);
+    std::fs::write(state_dir.join(broker::SIZES_FILE), sizes.render()).unwrap();
     runner.serve_queue(
         Broker::start(broker::Options {
             socket: socket.clone(),
@@ -359,7 +364,7 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
     };
 
     // One command is admitted and measured...
-    let running = Client::spawn(&socket);
+    let running = Client::spawn(&socket, "repo: running");
     until(
         "the command to run and be measured",
         &mut || {
@@ -368,13 +373,15 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
         &mut || status().is_some_and(|q| q.running.iter().any(|r| r.pgid > 1 && r.peak > 0)),
     );
     // ...and, with memory tight, the next client is held.
-    let waiting = Client::spawn(&socket);
+    let waiting = Client::spawn(&socket, "repo: waiting");
     until(
         "the second client to wait",
         &mut || {
             tick(35);
         },
-        &mut || status().is_some_and(|q| q.waiting.len() == 1),
+        &mut || {
+            status().is_some_and(|q| q.waiting.first().is_some_and(|w| w.need == peak + peak / 4))
+        },
     );
     // Warm: the cold measurement window has ended, and the measured peak has settled.
     // Reading the new wait reason from the status file confirms the transition was published.
