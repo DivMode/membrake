@@ -895,12 +895,18 @@ mod tests {
 
     #[test]
     fn lint_growing_into_its_reservation_does_not_freeze() {
-        use crate::queue::{Sample, Scheduler};
+        use crate::queue::{RequestClass, Sample, Scheduler};
         use crate::sizes::Demand;
 
         let mut e = Engine::new(Policy::default());
         let mut queue = Scheduler::new();
-        let id = queue.enqueue(1, "lint model split".into(), "bun run lint".into(), 0.0);
+        let id = queue.enqueue(
+            1,
+            "lint model split".into(),
+            "bun run lint".into(),
+            RequestClass::Default,
+            0.0,
+        );
         let demand = |_: &str| Demand {
             bytes: Some((19.4 * GIB as f64) as u64),
             ..Demand::default()

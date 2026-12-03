@@ -179,6 +179,9 @@ struct ExecArgs {
     /// arguments]
     #[arg(long, value_name = "LABEL")]
     label: Option<String>,
+    /// Put waiting CI jobs ahead of other waiting jobs (accepted value: ci)
+    #[arg(long, value_name = "CLASS")]
+    class: Option<membrake::queue::RequestClass>,
     /// The daemon's socket
     #[arg(long, value_name = "PATH", default_value = DEFAULT_SOCKET)]
     socket: PathBuf,
@@ -350,6 +353,7 @@ fn execute_as(cli: Cli, uid: u32, euid: u32) -> Result<ExitCode, String> {
         Command::Exec(a) => {
             return Ok(ExitCode::from(exec::run(exec::Args {
                 label: a.label,
+                class: a.class.unwrap_or_default(),
                 socket: a.socket,
                 command: a.command,
                 reap: a.reap,
@@ -378,6 +382,19 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::Command as Process;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn exec_rejects_unknown_queue_classes_and_names_ci() {
+        for value in ["default", "interactive", "CI"] {
+            let Err(error) =
+                Cli::try_parse_from(["membrake", "exec", "--class", value, "--", "true"])
+            else {
+                panic!("accepted {value:?}");
+            };
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.to_string().contains("expected ci"), "{error}");
+        }
+    }
 
     /// A simulated run is refused to root before anything else happens. `runner::run` opens
     /// the state directory, takes the lock and continues the jobs a previous run froze,

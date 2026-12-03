@@ -313,6 +313,7 @@ membrake replay samples.tsv    # run a recording back through the policy
 | `--on-event CMD` | — | Run on every freeze, resume and kill, with `MEMBRAKE_*` variables |
 | `--state-dir DIR` | `/var/db/membrake` | Records of frozen jobs and the queue's `queue.tsv`, `sizes.tsv` and `cap.tsv` |
 | `--socket PATH` | `/var/run/membrake.sock` | Where [`membrake exec`](#queue-membrake-exec) asks for its turn (mode 0666) |
+| `exec --class ci` | — | Put waiting CI jobs ahead of other waiting jobs under the same memory cap |
 | `--log-dir DIR` | `/var/log/membrake` | `samples.tsv` and `events.log` (dry runs default to a `dry-run` subdirectory) |
 | `--dry-run` | off | Decide and log, send nothing |
 
@@ -435,10 +436,15 @@ conditions:
   are capped at the budget. Starting a job can take the total over the budget
   and slow the running jobs.
 
+Use `membrake exec --class ci -- <command>` for CI jobs. Waiting CI jobs go
+ahead of other waiting jobs, in arrival order within each class. The class
+changes queue order only. The memory cap and the admission rules below apply
+equally to both classes, so another job can still backfill around a CI head.
+
 Requests waiting for the first run's measurement yield their turn. In calm
 memory, if the head is waiting to fit and has waited less than ten minutes,
-younger requests that fit can start in queue order. After ten minutes the head
-gets priority. EASY backfilling lets a younger request start if it fits now and
+requests behind it that fit can start in queue order. After ten minutes the head
+gets priority. EASY backfilling lets a request behind it start if it fits now and
 its learned runtime, plus a margin of 25% or 250 ms (whichever is greater), puts
 its predicted completion before or at the head's earliest estimated start.
 If no credible completion gives the head a start time, a backfill must fit the
@@ -451,8 +457,8 @@ reading shows that background memory plus their reservations plus its own need
 stays below the engine's tight line, the same ceiling as cap probes. After
 holding the turn for ten minutes it can also start on the next fresh, calm
 reading regardless of its memory estimate.
-The brake still monitors measured pressure. Younger requests wait until the
-exclusive job finishes.
+The brake still monitors measured pressure. Requests behind the head wait
+until the exclusive job finishes.
 
 The default cap is the engine's tight line (60% of RAM in use with the default
 policy). The daemon saves the learned cap, its timestamp and the RAM size in
@@ -497,9 +503,10 @@ admission's footprint plateau. Orphans reparented to launchd after the command
 leader exits fall outside the admission.
 
 `membrake status` shows the cap, measured background use, running jobs and
-current reservations, and waiting jobs' positions and reasons. After more
-than ten minutes in the queue, a request still waiting while nothing runs is
-marked stalled and gets one warning per idle spell in the events log.
+current reservations, and waiting jobs' positions and reasons. It marks waiting
+CI jobs with `[ci]`. After more than ten minutes in the queue, a request still
+waiting while nothing runs is marked stalled and gets one warning per idle
+spell in the events log.
 
 ### When the queue is unavailable
 
@@ -510,9 +517,10 @@ heartbeat advances, clients can stay queued or retry a full backlog
 indefinitely, keeping the timestamp of their first attempt. They back off
 between retries. A client whose connection drops after it is told its place
 tries to rejoin for up to 30 s, backing off from 250 ms to at most 4 s. The
-new daemon queues the request and admits it as usual. If the client cannot
-rejoin, it exits with an error. A new client exits immediately if there is
-no daemon, and a stale heartbeat (older than 60 s) also produces an error.
+new daemon queues the request with its original class and timestamp. If the
+client cannot rejoin, it exits with an error. A new client exits immediately
+if there is no daemon, and a stale heartbeat (older than 60 s) also produces
+an error.
 A daemon restart leaves already running commands running.
 
 A nested `membrake exec` runs directly while the admitting client identified

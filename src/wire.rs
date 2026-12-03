@@ -2,7 +2,7 @@
 //! ends share. One message per line, fields separated by a tab, version-tagged:
 //!
 //! ```text
-//! client -> daemon   REQUEST  v1  <label>  <signature>  [first-attempt unix micros]
+//! client -> daemon   REQUEST  v1  <label>  <signature>  [first-attempt unix micros  [class]]
 //!                    STARTED  <pgid>
 //!                    DONE     <exit code>  [elapsed ms, cpu ns, peak bytes, [complete]]
 //! daemon -> client   QUEUED   <position>  <need in bytes>  <reason>  (whenever any changes, and
@@ -21,7 +21,7 @@
 //! `STARTED` is sent once, after `GO`. Only a verified child group is sampled. A child that
 //! has already been reaped can still be represented by the usage in `DONE`.
 
-use crate::queue::WaitReason;
+use crate::queue::{RequestClass, WaitReason};
 
 pub(crate) const NOT_SCHEDULING: &str = "the queue is not scheduling";
 pub(crate) const TOO_MANY_CLIENTS: &str = "too many clients"; // Older brokers.
@@ -184,6 +184,7 @@ pub enum Message {
         label: String,
         signature: String,
         first_attempt_us: Option<u64>,
+        class: RequestClass,
     },
     /// The command is running as this process group.
     Started(i32),
@@ -198,11 +199,18 @@ impl Message {
                 label,
                 signature,
                 first_attempt_us,
+                class,
             } => {
+                use std::fmt::Write as _;
                 let mut line = format!("REQUEST\t{VERSION}\t{label}\t{signature}");
+                let class = class.field();
                 if let Some(at) = first_attempt_us {
-                    use std::fmt::Write as _;
                     let _ = write!(line, "\t{at}");
+                } else if class.is_some() {
+                    line.push('\t');
+                }
+                if let Some(class) = class {
+                    let _ = write!(line, "\t{class}");
                 }
                 line.push('\n');
                 line
@@ -236,10 +244,17 @@ impl Message {
                 let (Some(label), Some(signature)) = (fields.next(), fields.next()) else {
                     return Err("malformed message".into());
                 };
+                let first_attempt_us = fields.next().and_then(|at| at.parse().ok());
+                let class = fields
+                    .next()
+                    .map(str::parse)
+                    .transpose()?
+                    .unwrap_or_default();
                 Ok(Message::Request {
                     label: sanitize(label, MAX_LABEL),
                     signature: sanitize(signature, MAX_SIGNATURE),
-                    first_attempt_us: fields.next().and_then(|at| at.parse().ok()),
+                    first_attempt_us,
+                    class,
                 })
             }
             Some("STARTED") => Ok(Message::Started(number(fields.next())?)),
@@ -420,12 +435,39 @@ mod tests {
     }
 
     #[test]
+    fn request_class_round_trips_and_an_absent_field_defaults() {
+        let ci = Message::Request {
+            label: "tests".into(),
+            signature: "bun run test".into(),
+            first_attempt_us: Some(123),
+            class: RequestClass::Ci,
+        };
+        let classed = "REQUEST\tv1\ttests\tbun run test\t123\tci";
+        assert_eq!(ci.line(), format!("{classed}\n"));
+        assert_eq!(Message::parse(classed), Ok(ci));
+        for legacy in [
+            "REQUEST\tv1\ttests\tbun run test\t123",
+            "REQUEST\tv1\ttests\tbun run test",
+        ] {
+            assert!(matches!(
+                Message::parse(legacy),
+                Ok(Message::Request {
+                    class: RequestClass::Default,
+                    ..
+                })
+            ));
+        }
+        assert!(Message::parse("REQUEST\tv1\ttests\tbun run test\t123\tother").is_err());
+    }
+
+    #[test]
     fn messages_round_trip_and_bad_ones_are_refused() {
         for m in [
             Message::Request {
                 label: "tests".into(),
                 signature: "bun run test".into(),
                 first_attempt_us: Some(123),
+                class: RequestClass::Default,
             },
             Message::Started(4242),
             Message::Done(-1, None),

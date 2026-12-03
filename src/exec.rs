@@ -29,7 +29,7 @@
 //! (nix-config issue 270: on 2026-11-11 such a search reached every process group).
 
 use crate::jobs;
-use crate::queue::WaitReason;
+use crate::queue::{RequestClass, WaitReason};
 use crate::wire::{self, Completion, Message, Reply};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -58,6 +58,7 @@ const DEFAULT_PATH: &str = "/usr/bin:/bin";
 pub struct Args {
     /// What the queue shows for this command; its signature if None.
     pub label: Option<String>,
+    pub class: RequestClass,
     pub socket: PathBuf,
     pub command: Vec<OsString>,
     /// Stop what the command leaves running in its group when it ends, even when nothing
@@ -926,6 +927,7 @@ fn run_command(
 pub fn run(args: Args) -> i32 {
     let Args {
         label,
+        class,
         socket,
         command,
         reap: reap_always,
@@ -957,6 +959,7 @@ pub fn run(args: Args) -> i32 {
         ),
         signature: wire::signature(&command, label.as_deref()),
         first_attempt_us: Some((crate::signals::wall() * 1e6) as u64),
+        class,
     };
     let mut liveness = Liveness::new();
     let mut reported = String::new();

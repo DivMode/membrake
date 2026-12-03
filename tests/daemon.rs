@@ -1740,22 +1740,59 @@ fn exec_rejects_invalid_run_timeouts_before_connecting() {
 }
 
 #[test]
-fn queue_a_waiting_client_rejoins_after_a_daemon_restart() {
+fn queue_waiting_clients_rejoin_a_daemon_restart_with_their_class_and_place() {
+    use membrake::queue::RequestClass::{Ci, Default};
+
     let dir = scratch("qrestart");
     let socket = queue_socket("restart");
     let mut script = Script::new(&dir);
     script.tight(3);
     let daemon = queue_daemon(&script, &dir, &socket, NOTHING);
 
+    let mut older = Client::spawn(
+        &dir,
+        "older",
+        &socket,
+        &["--label", "older"],
+        &["/usr/bin/true"],
+    );
+    older.wait_said("position 1)");
     let ran = marker_file(&dir, "ran");
     let mut client = Client::spawn(
         &dir,
         "c",
         &socket,
-        &["--label", "restart"],
+        &["--class", "ci", "--label", "restart"],
         &["touch", &ran],
     );
-    client.wait_said("memory is tight");
+    client.wait_said("position ");
+    let mut newer = Client::spawn(
+        &dir,
+        "newer",
+        &socket,
+        &["--class", "ci", "--label", "newer"],
+        &["/usr/bin/true"],
+    );
+    newer.wait_said("position ");
+
+    let waiting = |dir: &Path| {
+        membrake::broker::read_queue(&dir.join("state"))
+            .ok()
+            .flatten()
+            .filter(|q| q.waiting.len() == 3)
+            .map(|q| {
+                q.waiting
+                    .into_iter()
+                    .map(|w| (w.position, w.label, w.class, w.since))
+                    .collect::<Vec<_>>()
+            })
+    };
+    let mut before = None;
+    wait_until("the first daemon to publish all three requests", 15, || {
+        script.tight(1);
+        before = waiting(&dir);
+        before.is_some()
+    });
     assert!(daemon.terminate().success());
     wait_until("the client to retry during the outage", 10, || {
         assert!(client.running(), "waiting client exited: {}", client.said());
@@ -1768,20 +1805,49 @@ fn queue_a_waiting_client_rejoins_after_a_daemon_restart() {
     let mut script = Script::new(&restarted);
     script.tight(3);
     let daemon = queue_daemon(&script, &restarted, &socket, NOTHING);
-    let state = restarted.join("state");
-    wait_until("the new daemon to queue the client", 15, || {
+    let mut after = None;
+    wait_until("the new daemon to queue all three clients", 15, || {
         assert!(client.running(), "waiting client exited: {}", client.said());
         assert!(
             !Path::new(&ran).exists(),
             "ran before the new daemon granted a turn"
         );
         script.tight(1);
-        membrake::broker::read_queue(&state)
-            .ok()
-            .flatten()
-            .is_some_and(|q| q.waiting.iter().any(|job| job.label == "restart"))
+        after = waiting(&restarted);
+        after.is_some()
     });
+    assert_eq!(before, after);
+    assert_eq!(
+        after
+            .unwrap()
+            .iter()
+            .map(|(position, label, class, _)| (*position, label.as_str(), *class))
+            .collect::<Vec<_>>(),
+        [(1, "restart", Ci), (2, "newer", Ci), (3, "older", Default)]
+    );
+
+    let status = Command::new(env!("CARGO_BIN_EXE_membrake"))
+        .arg("status")
+        .arg("--state-dir")
+        .arg(restarted.join("state"))
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status = String::from_utf8_lossy(&status.stdout);
+    for (label, class) in [("restart", "  [ci]"), ("newer", "  [ci]"), ("older", "")] {
+        assert!(
+            status.lines().any(|line| {
+                line.starts_with("  waiting")
+                    && line.contains(&format!("  {label}{class}  ["))
+                    && (class == "  [ci]" || !line.contains("[ci]"))
+            }),
+            "{status}"
+        );
+    }
+
     assert_eq!(client.code_while_calm(&mut script), Some(0));
+    assert_eq!(newer.code_while_calm(&mut script), Some(0));
+    assert_eq!(older.code_while_calm(&mut script), Some(0));
     assert!(Path::new(&ran).exists());
     assert!(daemon.terminate().success());
     let _ = fs::remove_dir_all(&dir);
