@@ -1,5 +1,5 @@
 //! Memory and CPU admission from measured background use and whole-job reservations.
-//! Younger requests can backfill within the current budget. Once the head has waited
+//! Requests behind the head can backfill within the current budget. Once the head has waited
 //! ten minutes, backfills must preserve its chance to start.
 
 use std::collections::VecDeque;
@@ -122,6 +122,36 @@ impl History {
     }
 }
 
+/// Admission order for waiting requests, from first to last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RequestClass {
+    Ci,
+    #[default]
+    Default,
+}
+
+impl RequestClass {
+    const CI_NAME: &str = "ci";
+
+    pub(crate) fn field(self) -> Option<&'static str> {
+        match self {
+            Self::Ci => Some(Self::CI_NAME),
+            Self::Default => None,
+        }
+    }
+}
+
+impl std::str::FromStr for RequestClass {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            Self::CI_NAME => Ok(Self::Ci),
+            _ => Err("expected ci"),
+        }
+    }
+}
+
 /// A command waiting for its turn.
 #[derive(Clone, Debug)]
 pub struct Waiting {
@@ -130,6 +160,7 @@ pub struct Waiting {
     pub session: i32,
     pub label: String,
     pub signature: String,
+    pub class: RequestClass,
     /// Wall-clock seconds when it asked.
     pub since: f64,
     stalled: bool,
@@ -367,13 +398,14 @@ impl std::fmt::Display for WaitReason {
 #[derive(Default)]
 pub struct Place {
     pub id: Id,
-    /// Counts from 1 in request order.
+    /// Counts from 1 in queue order.
     pub position: usize,
     pub need: u64,
     pub reason: WaitReason,
     pub session: i32,
     pub since: f64,
     pub label: String,
+    pub class: RequestClass,
     pub(crate) stalled: bool,
 }
 
@@ -402,7 +434,7 @@ pub struct Snapshot {
     /// 0 before the first reading.
     pub cap: u64,
     pub used: u64,
-    /// In request order.
+    /// In queue order.
     pub waiting: Vec<Place>,
     pub running: Vec<Admitted>,
 }
@@ -521,10 +553,19 @@ impl Scheduler {
         &self.running
     }
 
-    /// Order by the first connection attempt, with receipt order breaking ties.
-    pub fn enqueue(&mut self, session: i32, label: String, signature: String, wall: f64) -> Id {
+    /// Put CI first, then order each class by first attempt, with receipt order breaking ties.
+    pub fn enqueue(
+        &mut self,
+        session: i32,
+        label: String,
+        signature: String,
+        class: RequestClass,
+        wall: f64,
+    ) -> Id {
         self.next_id += 1;
-        let at = self.waiting.partition_point(|w| w.since <= wall);
+        let at = self
+            .waiting
+            .partition_point(|w| (w.class, w.since) <= (class, wall));
         self.waiting.insert(
             at,
             Waiting {
@@ -532,6 +573,7 @@ impl Scheduler {
                 session,
                 label,
                 signature,
+                class,
                 since: wall,
                 stalled: false,
             },
@@ -812,6 +854,7 @@ impl Scheduler {
             place.session = w.session;
             place.since = w.since;
             place.label.clone_from(&w.label);
+            place.class = w.class;
             place.stalled = w.stalled;
         }
 
@@ -1079,7 +1122,17 @@ mod tests {
     }
 
     fn ask_at(q: &mut Scheduler, session: i32, name: &str, wall: f64) -> Id {
-        q.enqueue(session, name.into(), name.into(), wall)
+        q.enqueue(
+            session,
+            name.into(),
+            name.into(),
+            RequestClass::Default,
+            wall,
+        )
+    }
+
+    fn ask_ci_at(q: &mut Scheduler, session: i32, name: &str, wall: f64) -> Id {
+        q.enqueue(session, name.into(), name.into(), RequestClass::Ci, wall)
     }
 
     fn names(q: &Scheduler) -> Vec<&str> {
@@ -1605,7 +1658,13 @@ mod tests {
         ] {
             let mut q = Scheduler::with_cpu_budget(24_000);
             let signature = crate::wire::signature(&argv, label);
-            let id = q.enqueue(1, label.unwrap_or("bun run check").into(), signature, 0.0);
+            let id = q.enqueue(
+                1,
+                label.unwrap_or("bun run check").into(),
+                signature,
+                RequestClass::Default,
+                0.0,
+            );
             assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
             if let Some((reserved, cpu)) = expected {
                 assert_eq!(
@@ -1621,7 +1680,7 @@ mod tests {
         let bare = crate::wire::signature(&argv, None);
         sizes.record_usage(&bare, 6 * GIB, Some(5000), None);
         let mut q = Scheduler::with_cpu_budget(24_000);
-        let id = q.enqueue(1, bare.clone(), bare, 0.0);
+        let id = q.enqueue(1, bare.clone(), bare, RequestClass::Default, 0.0);
         assert_eq!(step(&mut q, &calm(0.0), &|key| sizes.demand(key)), Some(id));
         assert_eq!((q.reserved(), q.cpu_committed()), (15 * GIB / 2, 5000));
     }
@@ -2300,7 +2359,7 @@ mod tests {
         let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
         let first = ask(&mut q, 1, "first");
         let second = ask(&mut q, 2, "second");
-        let recent = q.enqueue(3, "recent".into(), "recent".into(), 10.0);
+        let recent = ask_at(&mut q, 3, "recent", 10.0);
         let stalls =
             |q: &mut Scheduler, wall| q.new_stalls(wall).map(|job| job.id).collect::<Vec<_>>();
         assert!(stalls(&mut q, STALL_WAIT_SECONDS).is_empty());
@@ -2510,8 +2569,8 @@ mod tests {
     #[test]
     fn reconnection_keeps_the_original_request_order_across_sessions() {
         let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
-        let new = q.enqueue(2, "new".into(), "new".into(), 30.0);
-        let retry = q.enqueue(1, "old".into(), "old".into(), 10.0);
+        let new = ask_at(&mut q, 2, "new", 30.0);
+        let retry = ask_at(&mut q, 1, "old", 10.0);
         let mut view = Snapshot::default();
         q.snapshot(&unknown, &mut view);
         assert_eq!(
@@ -2521,6 +2580,101 @@ mod tests {
         let mut out = Vec::new();
         q.step(&calm(0.0), &unknown, &mut out);
         assert_eq!(out, [retry, new]);
+    }
+
+    #[test]
+    fn waiting_ci_requests_are_admitted_before_older_default_requests() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let wall = calm(0.0).wall;
+        let older = ask_at(&mut q, 1, "older", wall);
+        let ci = ask_ci_at(&mut q, 2, "ci", wall + 1.0);
+        let newer = ask_at(&mut q, 3, "newer", wall + 2.0);
+
+        let mut out = Vec::new();
+        q.step(&calm(2.0), &unknown, &mut out);
+        assert_eq!(out, [ci, older, newer]);
+    }
+
+    #[test]
+    fn requests_remain_fifo_within_each_class() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let later = ask_at(&mut q, 1, "later", 20.0);
+        let ci_later = ask_ci_at(&mut q, 2, "ci later", 40.0);
+        let earlier = ask_at(&mut q, 3, "earlier", 10.0);
+        let ci_earlier = ask_ci_at(&mut q, 4, "ci earlier", 30.0);
+        let ci_tie = ask_ci_at(&mut q, 5, "ci tie", 40.0);
+        let tie = ask_at(&mut q, 6, "tie", 20.0);
+
+        let mut view = Snapshot::default();
+        q.snapshot(&unknown, &mut view);
+        assert_eq!(
+            view.waiting.iter().map(|w| w.id).collect::<Vec<_>>(),
+            [ci_earlier, ci_later, ci_tie, earlier, later, tie]
+        );
+    }
+
+    #[test]
+    fn a_short_default_request_can_backfill_a_ci_head_without_delaying_it() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let learned = |name: &str| {
+            let (gib, seconds) = match name {
+                "incumbent" => (16, 10),
+                "ci" => (23, 2),
+                "long" => (1, 20),
+                "short" => (1, 2),
+                _ => unreachable!(),
+            };
+            Demand {
+                runtime_ms: Some(seconds * 1000),
+                ..memory(Some(gib * GIB))
+            }
+        };
+        let wall = calm(0.0).wall;
+        let incumbent = ask_at(&mut q, 1, "incumbent", wall);
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(incumbent));
+
+        // Beyond the head's grace period, only the short request can finish before it can start.
+        let long = ask_at(&mut q, 2, "long", wall - 601.0);
+        let ci = ask_ci_at(&mut q, 3, "ci", wall - 600.0);
+        let short = ask_at(&mut q, 4, "short", wall + 1.0);
+        let mut out = Vec::new();
+        q.step(&calm(1.0), &learned, &mut out);
+        assert_eq!(out, [short]);
+        assert_eq!(
+            q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
+            [ci, long]
+        );
+    }
+
+    #[test]
+    fn a_ci_head_that_does_not_fit_waits_for_memory() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let learned = |name: &str| {
+            memory(Some(
+                GIB * match name {
+                    "incumbent" => 16,
+                    "ci" => 27,
+                    "default" => 12,
+                    _ => unreachable!(),
+                },
+            ))
+        };
+        let wall = calm(0.0).wall;
+        let incumbent = ask_at(&mut q, 1, "incumbent", wall);
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(incumbent));
+
+        // The older request fits alone with the incumbent, but cannot share the CI head's
+        // reservation. Without a runtime estimate, it cannot backfill after the grace period.
+        ask_at(&mut q, 2, "default", wall - 601.0);
+        let ci = ask_ci_at(&mut q, 3, "ci", wall - 600.0);
+        assert_eq!(step(&mut q, &calm(1.0), &learned), None);
+        let mut view = Snapshot::default();
+        q.snapshot(&learned, &mut view);
+        assert_eq!(view.waiting[0].id, ci);
+        assert!(matches!(view.waiting[0].reason, WaitReason::Cap { .. }));
+
+        q.release(incumbent);
+        assert_eq!(step(&mut q, &calm(2.0), &learned), Some(ci));
     }
 
     /// Within one session the order never changes, whoever else comes and goes, and the

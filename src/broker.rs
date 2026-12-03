@@ -35,7 +35,9 @@
 
 use crate::engine::{Frozen, GroupReservations, Policy, include_covered_groups};
 use crate::jobs::{self, AGENT_CLI, Inspector, Job, Probe, ProcessTable, Regex};
-use crate::queue::{Id, Released, Reservation, Sample, Scheduler, Snapshot, WaitReason};
+use crate::queue::{
+    Id, Released, RequestClass, Reservation, Sample, Scheduler, Snapshot, WaitReason,
+};
 use crate::runner::{age, gb};
 use crate::signals::{self, Signals};
 use crate::sizes::Sizes;
@@ -808,9 +810,9 @@ impl Drop for Broker {
 // The status file
 
 /// The status file, in text. One header line, then one line per fact:
-/// `daemon`, `ram`, `cap` and `used` (bytes), `wait` rows in request order
-/// (position, session, wall-clock seconds when it asked, need, reason, label) and `run` rows
-/// (session, wall-clock seconds when it was admitted, process group or 0, peak, label).
+/// `daemon`, `ram`, `cap` and `used` (bytes), `wait` rows in queue order
+/// (position, session, wall-clock seconds when it asked, need, reason, label, optional class)
+/// and `run` rows (session, wall-clock seconds when it was admitted, group or 0, peak, label).
 fn render(view: &Snapshot, out: &mut String) {
     let _ = writeln!(
         out,
@@ -821,7 +823,7 @@ fn render(view: &Snapshot, out: &mut String) {
         view.used >> 20 << 20
     );
     for w in &view.waiting {
-        let _ = writeln!(
+        let _ = write!(
             out,
             "wait\t{}\t{}\t{}\t{}\t{}{}{}\t{}",
             w.position,
@@ -839,6 +841,10 @@ fn render(view: &Snapshot, out: &mut String) {
             },
             w.label
         );
+        if let Some(class) = w.class.field() {
+            let _ = write!(out, "\t{class}");
+        }
+        out.push('\n');
     }
     for r in &view.running {
         let _ = writeln!(
@@ -856,6 +862,7 @@ pub struct WaitRow {
     pub need: u64,
     pub reason: String,
     pub label: String,
+    pub class: RequestClass,
 }
 
 pub struct RunRow {
@@ -900,10 +907,15 @@ impl QueueFile {
                 ["cap", v] => file.cap = v.parse().ok()?,
                 ["used", v] => file.used = v.parse().ok()?,
                 ["wait", position, session, since, need, tail] => {
-                    let (reason, label) = if has_reason {
-                        tail.split_once('\t')?
+                    let (reason, label, class) = if has_reason {
+                        let (reason, tail) = tail.split_once('\t')?;
+                        let (label, class) = match tail.split_once('\t') {
+                            Some((label, class)) => (label, class.parse().ok()?),
+                            None => (tail, RequestClass::Default),
+                        };
+                        (reason, label, class)
                     } else {
-                        ("", *tail)
+                        ("", *tail, RequestClass::Default)
                     };
                     file.waiting.push(WaitRow {
                         position: position.parse().ok()?,
@@ -912,6 +924,7 @@ impl QueueFile {
                         need: need.parse().ok()?,
                         reason: reason.to_string(),
                         label: label.to_string(),
+                        class,
                     });
                 }
                 ["run", session, since, pgid, peak, label] => file.running.push(RunRow {
@@ -1295,6 +1308,7 @@ impl Ctx<'_> {
                     label,
                     signature,
                     first_attempt_us,
+                    class,
                 },
                 None,
             ) => {
@@ -1322,7 +1336,7 @@ impl Ctx<'_> {
                     .map_or(now, |at| at as f64 / 1e6);
                 let mut guard = lock(self.core);
                 guard.note("queue", text);
-                conn.id = Some(guard.sched.enqueue(session, label, signature, wall));
+                conn.id = Some(guard.sched.enqueue(session, label, signature, class, wall));
                 drop(guard);
                 if self.dry_run {
                     // A dry run holds nobody: the queue still decides, to be logged, but the
@@ -2077,6 +2091,7 @@ mod tests {
             123,
             "build".into(),
             "build".into(),
+            RequestClass::Default,
             signals::wall() - 11.0 * 60.0,
         );
         let mut sample = reading(100.0, 35);
@@ -2619,9 +2634,13 @@ mod tests {
         let core = test_core();
         let id = {
             let mut core = lock(&core);
-            let id = core
-                .sched
-                .enqueue(1, "tests".into(), "sig".into(), signals::wall());
+            let id = core.sched.enqueue(
+                1,
+                "tests".into(),
+                "sig".into(),
+                RequestClass::Default,
+                signals::wall(),
+            );
             let sample = Sample {
                 time: 1.0,
                 wall: signals::wall(),
@@ -2697,8 +2716,17 @@ mod tests {
         let (mut broker, _socket, dir) = broker("held", false);
         let core = Arc::clone(&broker.core);
         let mut guard = lock(&core);
-        let runaway = guard.sched.enqueue(1, "build".into(), "build".into(), 0.0);
-        let healthy = guard.sched.enqueue(2, "lint".into(), "lint".into(), 0.0);
+        let runaway = guard.sched.enqueue(
+            1,
+            "build".into(),
+            "build".into(),
+            RequestClass::Default,
+            0.0,
+        );
+        let healthy =
+            guard
+                .sched
+                .enqueue(2, "lint".into(), "lint".into(), RequestClass::Default, 0.0);
         guard.sched.step(
             &Sample {
                 time: 1.0,
@@ -2808,9 +2836,20 @@ mod tests {
             ] {
                 sizes.record_usage(name, gib << 30, Some(cpu), runtime);
             }
-            core.sched.enqueue(1, "watch".into(), "watch".into(), 1.0);
-            core.sched
-                .enqueue(1, "blocker".into(), "blocker".into(), 1.0);
+            core.sched.enqueue(
+                1,
+                "watch".into(),
+                "watch".into(),
+                RequestClass::Default,
+                1.0,
+            );
+            core.sched.enqueue(
+                1,
+                "blocker".into(),
+                "blocker".into(),
+                RequestClass::Default,
+                1.0,
+            );
             let sizes = Arc::clone(&core.sizes);
             core.sched.step(
                 &Sample {
@@ -2825,7 +2864,8 @@ mod tests {
                 &|name| sizes.demand(name),
                 &mut Vec::new(),
             );
-            core.sched.enqueue(1, "head".into(), "head".into(), 1.0);
+            core.sched
+                .enqueue(1, "head".into(), "head".into(), RequestClass::Default, 1.0);
             // At 19.8, a 500 ms job cannot finish by the head's promised 20.0 start.
             core.scheduled_at = Instant::now()
                 .checked_sub(Duration::from_millis(9800))

@@ -1045,19 +1045,22 @@ fn print_queue(state_dir: &Path, wall: f64) {
         );
     }
     for w in &queue.waiting {
+        let class = w
+            .class
+            .field()
+            .map_or_else(String::new, |name| format!("  [{name}]"));
         let reason = if w.reason.is_empty() {
             String::new()
         } else {
             format!("  [{}]", w.reason)
         };
         println!(
-            "  waiting   #{:<3} session {:<7} needs {:>7}  for {}  {}{}",
+            "  waiting   #{:<3} session {:<7} needs {:>7}  for {}  {}{class}{reason}",
             w.position,
             w.session,
             gb(w.need),
             age(wall - w.since),
-            w.label,
-            reason
+            w.label
         );
     }
 }
