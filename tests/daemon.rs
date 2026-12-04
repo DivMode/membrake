@@ -1744,16 +1744,17 @@ fn exec_refuses_watchers_before_contacting_the_queue() {
     let dir = scratch("exec-watch");
     let socket = queue_socket("exec-watch");
     for (command, one_shot) in [
-        (&["vitest"][..], "vitest run"),
-        (&["vitest", "example.test.ts", "run"], "vitest run"),
-        (&["bun", "run", "vitest"], "vitest run"),
+        (&["vitest", "watch"][..], "vitest run"),
         (
             &["bun", "run", "vitest", "--watch", "--project", "unit"],
             "vitest run",
         ),
         (&["vitest", "run", "--watch"], "vitest run"),
         (&["npx", "vitest", "run", "-w"], "vitest run"),
-        (&["pnpm", "--filter", "web", "exec", "vitest"], "vitest run"),
+        (
+            &["pnpm", "--filter", "web", "exec", "vitest", "--watch"],
+            "vitest run",
+        ),
         (&["tsc", "--watch"], "tsc --noEmit"),
         (&["./node_modules/.bin/tsc", "-w"], "tsc --noEmit"),
         (&["cargo", "watch"], "cargo check"),
@@ -1769,6 +1770,9 @@ fn exec_refuses_watchers_before_contacting_the_queue() {
     }
     for command in [
         &["vitest", "run"][..],
+        &["vitest"],
+        &["bun", "run", "vitest"],
+        &["vitest", "--config", "vitest.config.ts", "run"],
         &["vitest", "--run"],
         &["vitest", "--run", "--watch=false"],
         &["bun", "run", "vitest", "run"],

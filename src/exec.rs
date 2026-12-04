@@ -453,12 +453,7 @@ fn watcher_hint(command: &[OsString]) -> Option<&'static str> {
         let first = args.first().and_then(|arg| arg.to_str());
         let short_watch = args.iter().any(|arg| arg == "-w");
         match tool {
-            Some("vitest")
-                if watch
-                    || short_watch
-                    || matches!(first, Some("watch" | "dev"))
-                    || (first != Some("run") && !args.iter().any(|arg| arg == "--run")) =>
-            {
+            Some("vitest") if watch || short_watch || matches!(first, Some("watch" | "dev")) => {
                 return Some("use `vitest run` (or `vitest --run`) without watch flags");
             }
             Some("tsc") if watch || short_watch => {

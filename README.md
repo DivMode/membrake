@@ -342,11 +342,11 @@ membrake exec -- bun run test
 membrake exec --label "web types" -- tsc -p apps/web
 ```
 
-Queue commands must run once. Use `vitest run` or `vitest --run`, including
-with `bun run vitest`, and run `tsc` without `--watch` or `-w`. For
-`cargo watch`, run the Cargo subcommand directly, such as `cargo check`.
-`membrake exec` rejects watch flags such as `bun --watch` before asking
-the daemon for a turn.
+Queue commands must run once. `membrake exec` refuses an explicit watch request
+before asking the daemon for a turn: `--watch` (or `--watch=` anything but
+`false`), `-w` for `vitest` and `tsc`, `vitest watch` or `vitest dev`, and
+`cargo watch`. Plain `vitest` runs once outside an interactive terminal, so it is
+accepted; prefer `vitest run` anyway.
 
 The command runs as it would anywhere else, at full speed (the caller's priority:
 no `nice`, no QoS clamp), in a process group of its own, with its output and its exit code
