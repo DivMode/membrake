@@ -419,6 +419,57 @@ fn c_string(text: &OsStr) -> Result<CString, NotRun> {
     })
 }
 
+/// Recognises watch mode from argv, including when a package runner names the tool.
+fn watcher_hint(command: &[OsString]) -> Option<&'static str> {
+    let (program, args) = command.split_first()?;
+    let program = Path::new(program).file_name().and_then(OsStr::to_str);
+    let watch = args.iter().any(|arg| {
+        arg == "--watch"
+            || arg
+                .as_bytes()
+                .strip_prefix(b"--watch=")
+                .is_some_and(|value| value != b"false")
+    });
+    let invoked = match (program, args.first().and_then(|arg| arg.to_str())) {
+        (Some("bun"), Some("run" | "x")) | (Some("npm" | "pnpm" | "yarn"), Some("exec")) => {
+            &args[1..]
+        }
+        (Some("bunx" | "npx"), _) => args,
+        _ => command,
+    };
+    let invoked = match invoked {
+        [separator, rest @ ..] if separator == "--" => rest,
+        _ => invoked,
+    };
+    if let Some((tool, args)) = invoked.split_first() {
+        let tool = Path::new(tool).file_name().and_then(OsStr::to_str);
+        let first = args.first().and_then(|arg| arg.to_str());
+        let short_watch = args.iter().any(|arg| arg == "-w");
+        match tool {
+            Some("vitest")
+                if watch
+                    || short_watch
+                    || matches!(first, Some("watch" | "dev"))
+                    || (first != Some("run") && !args.iter().any(|arg| arg == "--run")) =>
+            {
+                return Some("use `vitest run` (or `vitest --run`) without watch flags");
+            }
+            Some("tsc") if watch || short_watch => {
+                return Some("remove the watch flag, for example `tsc --noEmit`");
+            }
+            Some("cargo") if first == Some("watch") => {
+                return Some("run the Cargo subcommand directly, for example `cargo check`");
+            }
+            _ => {}
+        }
+    }
+    watch.then_some(if program == Some("bun") {
+        "remove --watch from the Bun command, for example `bun run script.ts`"
+    } else {
+        "remove --watch to run once"
+    })
+}
+
 /// Starts the command as the leader of a new process group, at the caller's priority, with
 /// the new admission in its environment. Returns its pid, which is also its group, and the
 /// time at which `posix_spawn` returned successfully. Looks up the program the way a shell
@@ -509,12 +560,23 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<(i32, Ins
     outcome
 }
 
+/// How often to look again while observing the command's stop or resume.
+const CHILD_LOOK: Duration = Duration::from_millis(50);
+
 /// Checks whether the command has exited without reaping it. A zombie keeps its pid, and so
 /// its group's number, until `release` collects it. If it exited, reports whether by signal.
 fn wait_for_exit(pid: i32, nonblocking: bool) -> Result<Option<bool>, String> {
     let options = libc::WEXITED | if nonblocking { libc::WNOHANG } else { 0 };
-    wait_status(pid, options)
-        .map(|status| status.map(|code| matches!(code, libc::CLD_KILLED | libc::CLD_DUMPED)))
+    loop {
+        match wait_status(pid, options)? {
+            Some(libc::CLD_EXITED) => return Ok(Some(false)),
+            Some(libc::CLD_KILLED | libc::CLD_DUMPED) => return Ok(Some(true)),
+            _ if nonblocking => return Ok(None),
+            // Darwin can report CLD_STOPPED even with WEXITED alone. WNOWAIT leaves that
+            // status available, so back off before checking again for a real exit.
+            _ => std::thread::sleep(CHILD_LOOK),
+        }
+    }
 }
 
 /// Observe the child directly without consuming its status. `waitpid` with stop and
@@ -547,7 +609,6 @@ fn wait_status(pid: i32, options: libc::c_int) -> Result<Option<libc::c_int>, St
 /// Returns `None` for expiry or `Some` for an exit, with whether it was by signal.
 /// Stopped intervals are measured from the observations of stop and resume.
 fn wait_for_run(pid: i32, started: Instant, limit: Duration) -> Result<Option<bool>, String> {
-    const LOOK: Duration = Duration::from_millis(50);
     let mut elapsed = Duration::ZERO;
     let mut observed = started;
     let mut stopped = false;
@@ -569,13 +630,13 @@ fn wait_for_run(pid: i32, started: Instant, limit: Duration) -> Result<Option<bo
             _ => {}
         }
         if stopped {
-            std::thread::sleep(LOOK);
+            std::thread::sleep(CHILD_LOOK);
         } else {
             let remaining = limit.saturating_sub(elapsed);
             if remaining.is_zero() {
                 return Ok(None);
             }
-            std::thread::sleep(remaining.min(LOOK));
+            std::thread::sleep(remaining.min(CHILD_LOOK));
         }
     }
 }
@@ -933,6 +994,10 @@ pub fn run(args: Args) -> i32 {
         reap: reap_always,
         run_timeout,
     } = args;
+    if let Some(hint) = watcher_hint(&command) {
+        say(&format!("watch mode cannot be queued; {hint}"));
+        return 2;
+    }
     if std::env::var(ADMITTED)
         .ok()
         .as_deref()
@@ -1074,6 +1139,45 @@ impl Liveness {
 mod tests {
     use super::*;
     use crate::queue::GIB;
+
+    #[test]
+    fn stopped_child_does_not_look_exited() {
+        use crate::testutil::Sleeper;
+        use std::process::Stdio;
+        use std::sync::mpsc;
+
+        let mut child = Sleeper(
+            Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.pid();
+        // SAFETY: this test just spawned the child and still holds it.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        assert!(child.settles(true));
+
+        let (send, receive) = mpsc::channel();
+        let observer = std::thread::spawn(move || {
+            send.send(wait_for_exit(pid, false)).unwrap();
+        });
+        let during_stop = receive.recv_timeout(Duration::from_secs(12));
+        let still_stopped = child.stopped();
+        let polled_exit = wait_for_exit(pid, true);
+
+        drop(child.0.stdin.take());
+        // SAFETY: same child as above. Closing stdin lets it exit on resume.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        assert_eq!(during_stop, Err(mpsc::RecvTimeoutError::Timeout));
+        assert!(still_stopped);
+        assert_eq!(polled_exit, Ok(None));
+        assert_eq!(
+            receive.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(Some(false)))
+        );
+        observer.join().unwrap();
+        assert!(child.0.wait().unwrap().success());
+    }
 
     #[test]
     fn run_timeout_accepts_whole_seconds_minutes_and_hours() {

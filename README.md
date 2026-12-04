@@ -105,7 +105,9 @@ stateDiagram-v2
 2. **Resume.** Five calm readings resume the first group. An isolated pressure
    reading pauses the count. Sustained pressure that fully trips a freeze arm
    resets it. Subsequent groups resume oldest first, spaced by the settle period.
-   The queue's low-memory admission gate still applies.
+   The queue's low-memory admission gate still applies. While a command is
+   frozen, its `membrake exec` client keeps waiting for it to exit, including
+   when the client was started with `--reap`.
 3. **Kill.** At sustained measured kill pressure the brake can send
    `SIGTERM` with up to 5 s of grace (`--term-seconds`) before `SIGKILL` to an
    unqueued job.
@@ -339,6 +341,12 @@ and the running jobs' CPU commitments to decide when to start it.
 membrake exec -- bun run test
 membrake exec --label "web types" -- tsc -p apps/web
 ```
+
+Queue commands must run once. Use `vitest run` or `vitest --run`, including
+with `bun run vitest`, and run `tsc` without `--watch` or `-w`. For
+`cargo watch`, run the Cargo subcommand directly, such as `cargo check`.
+`membrake exec` rejects watch flags such as `bun --watch` before asking
+the daemon for a turn.
 
 The command runs as it would anywhere else, at full speed (the caller's priority:
 no `nice`, no QoS clamp), in a process group of its own, with its output and its exit code

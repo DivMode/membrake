@@ -1740,6 +1740,52 @@ fn exec_rejects_invalid_run_timeouts_before_connecting() {
 }
 
 #[test]
+fn exec_refuses_watchers_before_contacting_the_queue() {
+    let dir = scratch("exec-watch");
+    let socket = queue_socket("exec-watch");
+    for (command, one_shot) in [
+        (&["vitest"][..], "vitest run"),
+        (&["vitest", "example.test.ts", "run"], "vitest run"),
+        (&["bun", "run", "vitest"], "vitest run"),
+        (
+            &["bun", "run", "vitest", "--watch", "--project", "unit"],
+            "vitest run",
+        ),
+        (&["vitest", "run", "--watch"], "vitest run"),
+        (&["npx", "vitest", "run", "-w"], "vitest run"),
+        (&["tsc", "--watch"], "tsc --noEmit"),
+        (&["./node_modules/.bin/tsc", "-w"], "tsc --noEmit"),
+        (&["cargo", "watch"], "cargo check"),
+        (&["bun", "--watch", "script.ts"], "bun run script.ts"),
+        (&["some-tool", "--watch"], "remove --watch"),
+        (&["some-tool", "--watch=true"], "remove --watch"),
+    ] {
+        let mut client = Client::spawn(&dir, "watch", &socket, &[], command);
+        let code = client.code();
+        let said = client.said();
+        assert_eq!(code, Some(2), "{command:?}: {said}");
+        assert!(said.contains(one_shot), "{command:?}: {said}");
+    }
+    for command in [
+        &["vitest", "run"][..],
+        &["vitest", "--run"],
+        &["vitest", "--run", "--watch=false"],
+        &["bun", "run", "vitest", "run"],
+        &["tsc", "--noEmit"],
+    ] {
+        let mut client = Client::spawn(&dir, "one-shot", &socket, &[], command);
+        let code = client.code();
+        let said = client.said();
+        assert_eq!(code, Some(1), "{command:?}: {said}");
+        assert!(
+            said.contains("no daemon is listening"),
+            "{command:?}: {said}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn queue_waiting_clients_rejoin_a_daemon_restart_with_their_class_and_place() {
     use membrake::queue::RequestClass::{Ci, Default};
 
