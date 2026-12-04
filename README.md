@@ -419,8 +419,9 @@ conditions:
   admission counts 125% of that footprint while the latest reading includes
   the job. A plateau requires at least 20 samples spanning 30 s or more with
   at most 5% growth in the observed peak. If the plateaued peak grows by more
-  than 5% within the window or since the discount began, the window restarts
-  and admission restores the full reservation.
+  than 5% within the window or since the discount began, admission restores
+  the full reservation for at least 30 s. Cold siblings still use the rolling
+  sample window.
   An unmeasured command reserves the greater of 4 GiB and one eighth of the
   cap. For a signature without a profile, siblings wait until the first run
   records usage or a running sibling's observed peak plateaus. After a
@@ -451,7 +452,9 @@ gets priority. EASY backfilling lets a request behind it start if it fits now an
 its learned runtime, plus a margin of 25% or 250 ms (whichever is greater), puts
 its predicted completion before or at the head's earliest estimated start.
 If no credible completion gives the head a start time, a backfill must fit the
-current commitments and leave the head's share reserved against other backfills.
+current commitments and leave room for the head. When deciding which running
+jobs could share that room with the head, the scheduler uses 125% of each
+job's measured peak. It budgets the current charge for each of those jobs.
 
 A head whose memory need meets or exceeds the current cap holds an exclusive
 turn. It can start on its own when the queue's running list is empty and memory

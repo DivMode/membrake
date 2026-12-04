@@ -179,6 +179,8 @@ struct Footprint {
     time: f64,
     bytes: u64,
     peak: u64,
+    /// Earliest time the admission charge can drop again after renewed growth.
+    discount_not_before: f64,
 }
 
 /// A command that has been told to start, until it ends.
@@ -287,10 +289,11 @@ impl Running {
     /// Memory charged for admission. The brake ranks against `limit()`.
     fn reservation(&self, sample_time: f64) -> u64 {
         let measured = with_margin(self.peak);
-        if self
-            .footprints
-            .back()
-            .is_some_and(|sample| sample.time == sample_time)
+        if self.plateau_peak.is_some()
+            && self
+                .footprints
+                .back()
+                .is_some_and(|sample| sample.time == sample_time)
             && self.has_plateaued()
         {
             measured
@@ -647,19 +650,26 @@ impl Scheduler {
                 job.footprints.pop_front();
             }
             job.peak = job.peak.max(bytes);
-            job.footprints.push_back(Footprint {
-                time: now,
-                bytes,
-                peak: job.peak,
-            });
-            if job
+            let discount_not_before = if job
                 .footprints
                 .front()
                 .zip(job.plateau_peak)
                 .is_some_and(|(first, plateau)| peak_grew(first.peak.min(plateau.get()), job.peak))
             {
-                job.restart_plateau();
-            } else if job.plateau_peak.is_none() && job.has_plateaued() {
+                job.plateau_peak = None;
+                now + COLD_PLATEAU_SECONDS
+            } else {
+                job.footprints
+                    .back()
+                    .map_or(now, |sample| sample.discount_not_before)
+            };
+            job.footprints.push_back(Footprint {
+                time: now,
+                bytes,
+                peak: job.peak,
+                discount_not_before,
+            });
+            if job.plateau_peak.is_none() && now >= discount_not_before && job.has_plateaued() {
                 job.plateau_peak = NonZeroU64::new(job.peak);
             }
         }
@@ -793,16 +803,18 @@ impl Scheduler {
         }
     }
 
-    /// Without a completion estimate, assume every incumbent that can coexist with
-    /// the head might still be running when it starts. Backfills must also fit now.
+    /// Without a completion estimate, assume every incumbent that could coexist with
+    /// the head after a plateau might still be running when it starts. Budget its
+    /// current charge and require backfills to fit now.
     fn fits_spare(&self, head_id: Id, head_need: u64, candidate: Estimate) -> bool {
         let mut memory = head_need.saturating_add(candidate.need);
         let mut cpu = self.cpu_need(candidate.demand);
         for job in &self.running {
-            let reservation = job.reservation(self.sample_time);
             let cores = job.cores(self.cpu_budget);
-            if job.backfill_for == Some(head_id) || self.fits(head_need, reservation, cores) {
-                memory = memory.saturating_add(reservation);
+            if job.backfill_for == Some(head_id)
+                || self.fits(head_need, with_margin(job.peak), cores)
+            {
+                memory = memory.saturating_add(job.reservation(self.sample_time));
                 cpu = cpu.saturating_add(cores);
             }
         }
@@ -1986,6 +1998,32 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_sibling_can_start_when_renewed_growth_revokes_the_discount() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let learned = |_: &str| Demand::default();
+        let sample = |time| Sample {
+            ram: 2 * RAM,
+            ..at(time, 85)
+        };
+        let first = ask(&mut q, 1, "build");
+        assert_eq!(step(&mut q, &sample(0.0), &learned), Some(first));
+        for t in 1..=62 {
+            let time = f64::from(t);
+            let bytes = if t <= 31 { 10 * GIB } else { 41 * GIB / 4 };
+            q.observe(first, bytes, time);
+            step(&mut q, &sample(time), &learned);
+        }
+        assert_eq!(q.reserved(), 205 * GIB / 16);
+
+        let sibling = ask(&mut q, 2, "build");
+        // 10.75 GiB is above the discount's 10 GiB reference, but only 4.88%
+        // above the rolling window's 10.25 GiB baseline.
+        q.observe(first, 43 * GIB / 4, 63.0);
+        assert_eq!(step(&mut q, &sample(63.0), &learned), Some(sibling));
+        assert_eq!(q.running()[0].reservation(q.sample_time()), 15 * GIB);
+    }
+
+    #[test]
     fn easy_backfills_only_jobs_finishing_by_the_heads_earliest_start() {
         let mut q = Scheduler::with_cpu_budget(4 * MILLICORES);
         let learned = |s: &str| {
@@ -2047,9 +2085,56 @@ mod tests {
         step(&mut q, &calm(0.0), &learned);
         let head = ask(&mut q, 2, "head");
         let small = ask(&mut q, 3, "small");
-        assert_eq!(step(&mut q, &calm(1.0), &learned), Some(small));
+        // The watch and head cannot coexist even if the watch's charge drops to 20 GiB.
+        q.observe(watch, 16 * GIB, 1.0);
+        assert_eq!(step(&mut q, &at(1.0, 64), &learned), Some(small));
         q.release(watch);
         assert_eq!(step(&mut q, &calm(2.0), &learned), Some(head));
+    }
+
+    #[test]
+    fn a_backfill_cannot_delay_a_head_that_will_fit_when_an_incumbent_plateaus() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let learned = |name: &str| {
+            memory(Some(
+                GIB * match name {
+                    "watch" => 20,
+                    "head" => 18,
+                    _ => 4,
+                },
+            ))
+        };
+        let watch = ask(&mut q, 1, "watch");
+        let worker = ask(&mut q, 2, "worker");
+        let mut out = Vec::new();
+        q.step(&calm(0.0), &learned, &mut out);
+        assert_eq!(out, [watch, worker]);
+
+        let tick = |q: &mut Scheduler, time| {
+            q.observe(watch, 8 * GIB, time);
+            q.observe(worker, 4 * GIB, time);
+            step(q, &at(time, 68), &learned)
+        };
+        for t in 1..30 {
+            tick(&mut q, f64::from(t));
+        }
+
+        let wall = calm(30.0).wall;
+        let head = ask_at(&mut q, 3, "head", wall - 61.0);
+        let small = ask_at(&mut q, 4, "small", wall);
+        assert_eq!(q.used(), 20 * GIB);
+        assert_eq!(q.reserved(), 30 * GIB);
+        assert_eq!(
+            tick(&mut q, 30.0),
+            None,
+            "a 5 GiB backfill fits now but would delay the head"
+        );
+        assert_eq!(
+            tick(&mut q, 31.0),
+            Some(head),
+            "the head fits once the watch is charged 10 GiB"
+        );
+        assert_eq!(q.waiting()[0].id, small);
     }
 
     #[test]
