@@ -1753,6 +1753,7 @@ fn exec_refuses_watchers_before_contacting_the_queue() {
         ),
         (&["vitest", "run", "--watch"], "vitest run"),
         (&["npx", "vitest", "run", "-w"], "vitest run"),
+        (&["pnpm", "--filter", "web", "exec", "vitest"], "vitest run"),
         (&["tsc", "--watch"], "tsc --noEmit"),
         (&["./node_modules/.bin/tsc", "-w"], "tsc --noEmit"),
         (&["cargo", "watch"], "cargo check"),
@@ -1771,6 +1772,7 @@ fn exec_refuses_watchers_before_contacting_the_queue() {
         &["vitest", "--run"],
         &["vitest", "--run", "--watch=false"],
         &["bun", "run", "vitest", "run"],
+        &["pnpm", "--filter", "web", "exec", "vitest", "run"],
         &["tsc", "--noEmit"],
     ] {
         let mut client = Client::spawn(&dir, "one-shot", &socket, &[], command);

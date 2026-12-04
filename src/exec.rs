@@ -430,13 +430,20 @@ fn watcher_hint(command: &[OsString]) -> Option<&'static str> {
                 .strip_prefix(b"--watch=")
                 .is_some_and(|value| value != b"false")
     });
-    let invoked = match (program, args.first().and_then(|arg| arg.to_str())) {
-        (Some("bun"), Some("run" | "x")) | (Some("npm" | "pnpm" | "yarn"), Some("exec")) => {
-            &args[1..]
-        }
-        (Some("bunx" | "npx"), _) => args,
-        _ => command,
+    // A package runner's own options (`pnpm --filter web exec vitest`) come before its
+    // subcommand, so the tool is whatever follows the first `run`, `exec`, `x` or `dlx`.
+    let subcommand = |names: &[&str]| {
+        args.iter()
+            .position(|arg| arg.to_str().is_some_and(|arg| names.contains(&arg)))
+            .map(|at| &args[at + 1..])
     };
+    let invoked = match program {
+        Some("bun") => subcommand(&["run", "x"]),
+        Some("npm" | "pnpm" | "yarn") => subcommand(&["exec", "dlx"]),
+        Some("bunx" | "npx") => Some(args),
+        _ => None,
+    }
+    .unwrap_or(command);
     let invoked = match invoked {
         [separator, rest @ ..] if separator == "--" => rest,
         _ => invoked,
