@@ -422,18 +422,22 @@ conditions:
   holds admission for up to 300 s while the brake continues trying to resume it.
 - `background + reserved + need < cap`. Background is the last 5 s of
   measured memory in use, less the admitted footprints measured with each
-  reading. Each running job holds the greater of its starting need and 125%
-  of its largest observed footprint for its whole run. An unmeasured command
-  reserves the greater of 4 GiB and one eighth of the cap. For a signature
-  without a profile, siblings wait until the first run records usage or a
-  running sibling's observed peak plateaus. A plateau requires at least 30 s
-  of footprint samples and no more than 5% growth in the observed peak over
-  the last 30 s. After a plateau, each new sibling reserves the greater of
-  the cold default and 125% of the largest peak observed among its running
-  siblings.
+  reading. Each running job initially holds the greater of its starting need
+  and 125% of its largest observed footprint. After its peak plateaus,
+  admission counts 125% of that footprint while the latest reading includes
+  the job. A plateau requires at least 20 samples spanning 30 s or more with
+  at most 5% growth in the observed peak. If the plateaued peak grows by more
+  than 5% within the window or since the discount began, admission restores
+  the full reservation for at least 30 s. Cold siblings still use the rolling
+  sample window.
+  An unmeasured command reserves the greater of 4 GiB and one eighth of the
+  cap. For a signature without a profile, siblings wait until the first run
+  records usage or a running sibling's observed peak plateaus. After a
+  plateau, each new sibling reserves the greater of the cold default and
+  125% of the largest peak observed among its running siblings.
   Other signatures can start or backfill when they fit. If the first command
   fails or its client disappears, the next sibling can take its turn. Learned
-  commands reserve 125% of their recent peak.
+  commands start with 125% of their recent peak reserved.
 - CPU budget defaults to 80% of logical cores, with a minimum of one core.
   `--cpu-headroom-percent` sets the budget as a share below the machine's core
   count. A request may start while running jobs commit fewer cores than the
@@ -450,21 +454,23 @@ changes queue order only. The memory cap and the admission rules below apply
 equally to both classes, so another job can still backfill around a CI head.
 
 Requests waiting for the first run's measurement yield their turn. In calm
-memory, if the head is waiting to fit and has waited less than ten minutes,
-requests behind it that fit can start in queue order. After ten minutes the head
+memory, if the head is waiting to fit and has waited less than 60 s,
+requests behind it that fit can start in queue order. At 60 s the head
 gets priority. EASY backfilling lets a request behind it start if it fits now and
 its learned runtime, plus a margin of 25% or 250 ms (whichever is greater), puts
 its predicted completion before or at the head's earliest estimated start.
 If no credible completion gives the head a start time, a backfill must fit the
-current commitments and leave the head's share reserved against other backfills.
+current commitments and leave room for the head. When deciding which running
+jobs could share that room with the head, the scheduler uses 125% of each
+job's measured peak. It budgets the current charge for each of those jobs.
 
 A head whose memory need meets or exceeds the current cap holds an exclusive
 turn. It can start on its own when the queue's running list is empty and memory
 pressure permits a start. It can start beside running jobs when a fresh, calm
 reading shows that background memory plus their reservations plus its own need
 stays below the engine's tight line, the same ceiling as cap probes. After
-holding the turn for ten minutes it can also start on the next fresh, calm
-reading regardless of its memory estimate.
+holding the turn for ten minutes it can also start on a fresh, calm reading
+if the running jobs' reservations plus its own need stay below that line.
 The brake still monitors measured pressure. Requests behind the head wait
 until the exclusive job finishes.
 
