@@ -61,6 +61,8 @@ pub struct Demand {
     pub bytes: Option<u64>,
     pub millicores: Option<u32>,
     pub runtime_ms: Option<u64>,
+    /// Another label's history: the repository's shared profile or the bare command's.
+    pub borrowed: bool,
 }
 
 impl Demand {
@@ -175,20 +177,25 @@ impl Sizes {
         self.demand(signature).bytes
     }
 
+    /// A labeled job without its own profile borrows its repository's shared one, else the
+    /// bare command's. The queue lets a borrowed peak lower the cold default, never raise it.
     pub fn demand(&self, signature: &str) -> Demand {
-        self.entries
-            .get(signature)
-            .or_else(|| {
+        let (entry, borrowed) = match self.entries.get(signature) {
+            Some(own) => (Some(own), false),
+            None => {
                 let mut buffer = [0; MAX_SIGNATURE];
-                self.entries
-                    .get(wire::repository_signature(signature, &mut buffer)?)
-            })
-            .or_else(|| self.entries.get(wire::legacy_signature(signature)?))
-            .map_or(Demand::default(), |e| Demand {
-                bytes: e.memory_peak(),
-                millicores: e.cpu.max(),
-                runtime_ms: e.runtime_ms,
-            })
+                let shared = wire::repository_signature(signature, &mut buffer)
+                    .and_then(|key| self.entries.get(key))
+                    .or_else(|| self.entries.get(wire::legacy_signature(signature)?));
+                (shared, true)
+            }
+        };
+        entry.map_or(Demand::default(), |e| Demand {
+            bytes: e.memory_peak(),
+            millicores: e.cpu.max(),
+            runtime_ms: e.runtime_ms,
+            borrowed,
+        })
     }
 
     /// Folds in one observed peak. A peak of zero (the command ended before it was ever

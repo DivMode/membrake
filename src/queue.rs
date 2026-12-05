@@ -171,6 +171,8 @@ pub struct Waiting {
 struct Estimate {
     demand: Demand,
     need: u64,
+    /// The need is the unmeasured default, not a learned peak.
+    cold: bool,
     measuring: bool,
 }
 
@@ -693,9 +695,13 @@ impl Scheduler {
 
     fn estimate(&self, job: &Waiting, learned: &dyn Fn(&str) -> Demand) -> Estimate {
         let demand = learned(&job.signature);
-        let mut need = demand
-            .bytes
-            .map_or_else(|| (4 * GIB).max(self.cap.unwrap_or(0) / 8), with_margin);
+        let cold_default = (4 * GIB).max(self.cap.unwrap_or(0) / 8);
+        // Another label's peak can be any command sharing this signature, a full suite as
+        // well as one test file: it may lower the cold default but never raise it.
+        let (mut need, cold) = match demand.bytes.map(with_margin) {
+            Some(need) if !demand.borrowed || need < cold_default => (need, false),
+            _ => (cold_default, true),
+        };
         let mut measuring = false;
         if !demand.has_profile() {
             let mut plateaued = false;
@@ -713,6 +719,7 @@ impl Scheduler {
         Estimate {
             demand,
             need,
+            cold,
             measuring,
         }
     }
@@ -1076,7 +1083,9 @@ impl Scheduler {
                     };
                     backfill
                 };
-            let Estimate { need, demand, .. } = estimate;
+            let Estimate {
+                need, demand, cold, ..
+            } = estimate;
             let cpu_need = self.cpu_need(demand);
             let w = self.waiting.remove(at);
             if self.running.is_empty() {
@@ -1094,7 +1103,7 @@ impl Scheduler {
                 waited: (wall - w.since).max(0.0),
                 need,
                 cpu_need,
-                cold: demand.bytes.is_none(),
+                cold,
                 exclusive,
                 backfill_for,
                 runtime_ms: demand.runtime_ms,
@@ -1156,6 +1165,7 @@ mod tests {
             bytes: bytes.or(Some(4 * GIB / 5)),
             millicores: Some(MILLICORES),
             runtime_ms: None,
+            borrowed: false,
         }
     }
 
@@ -1243,6 +1253,7 @@ mod tests {
                     bytes: Some(GIB),
                     millicores: Some(2000),
                     runtime_ms: None,
+                    borrowed: false,
                 }
             }
         };
@@ -1261,6 +1272,7 @@ mod tests {
             bytes: Some(GIB),
             millicores: Some(if s == "waiter" { 3 } else { 1 } * MILLICORES),
             runtime_ms: None,
+            borrowed: false,
         };
         ask(&mut q, 1, "watch");
         let first = ask(&mut q, 2, "first");
@@ -1291,6 +1303,7 @@ mod tests {
                 _ => 1000,
             }),
             runtime_ms: None,
+            borrowed: false,
         };
         let watch = ask(&mut q, 1, "watch");
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(watch));
@@ -1733,6 +1746,41 @@ mod tests {
     }
 
     #[test]
+    fn a_new_label_is_never_held_to_a_larger_shared_peak_than_the_cold_default() {
+        let argv = ["cargo".into(), "test".into()];
+        let suite = crate::wire::signature(&argv, Some("repo: full suite"));
+        let check = crate::wire::signature(&argv, Some("repo: small check"));
+        let mut sizes = crate::sizes::Sizes::default();
+        sizes.record(&suite, 20 * GIB);
+        let learned = |signature: &str| sizes.demand(signature);
+        let cold_default = 60 * GIB / 8;
+
+        let mut q = Scheduler::with_cpu_budget(24_000);
+        let id = q.enqueue(
+            1,
+            "repo: small check".into(),
+            check,
+            RequestClass::Default,
+            0.0,
+        );
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
+        assert_eq!(q.reserved(), cold_default);
+        assert!(q.running()[0].cold, "the brake ranks it as a cold guess");
+
+        let mut q = Scheduler::with_cpu_budget(24_000);
+        let id = q.enqueue(
+            1,
+            "repo: full suite".into(),
+            suite,
+            RequestClass::Default,
+            0.0,
+        );
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
+        assert_eq!(q.reserved(), 25 * GIB, "its own peak plus a quarter");
+        assert!(!q.running()[0].cold);
+    }
+
+    #[test]
     fn cpu_heavy_jobs_wait_and_start_in_arrival_order_as_cores_free_up() {
         let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
         let mut sizes = crate::sizes::Sizes::default();
@@ -2039,6 +2087,7 @@ mod tests {
                 bytes: Some(gib * GIB),
                 millicores: Some(cores * MILLICORES),
                 runtime_ms: seconds.map(|s| s * 1000),
+                borrowed: false,
             }
         };
         ask(&mut q, 1, "watch");
@@ -2080,6 +2129,7 @@ mod tests {
                 } * GIB,
             ),
             runtime_ms: None,
+            borrowed: false,
         };
         let watch = ask(&mut q, 1, "watch");
         step(&mut q, &calm(0.0), &learned);
@@ -2969,6 +3019,7 @@ mod tests {
                 "late" => Some(500),
                 _ => None,
             },
+            borrowed: false,
         };
         ask(&mut q, 1, "watch");
         ask(&mut q, 1, "blocker");

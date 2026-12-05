@@ -326,7 +326,9 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
     );
     let mut sizes = membrake::sizes::Sizes::default();
     let learned = membrake::wire::signature(&["sleep".into(), "300".into()], Some("repo: prior"));
-    let peak = 6 * membrake::queue::GIB;
+    // Borrowed by the new labels below. With a margin it stays under the cold default's
+    // 4 GiB floor, so their need is this peak's on any machine.
+    let peak = 2 * membrake::queue::GIB;
     sizes.record(&learned, peak);
     std::fs::write(state_dir.join(broker::SIZES_FILE), sizes.render()).unwrap();
     runner.serve_queue(

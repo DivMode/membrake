@@ -444,7 +444,12 @@ conditions:
   125% of the largest peak observed among its running siblings.
   Other signatures can start or backfill when they fit. If the first command
   fails or its client disappears, the next sibling can take its turn. Learned
-  commands start with 125% of their recent peak reserved.
+  commands start with 125% of their recent peak reserved. A labeled command
+  without its own profile that borrows another one (see below) reserves the
+  smaller of 125% of the borrowed peak and the cold default: the borrowed peak
+  may come from a larger run of the same signature, such as a full suite
+  where this label runs one test file. A borrowed reservation at the cold
+  default counts as cold.
 - CPU budget defaults to 80% of logical cores, with a minimum of one core.
   `--cpu-headroom-percent` sets the budget as a share below the machine's core
   count. A request may start while running jobs commit fewer cores than the
@@ -500,9 +505,11 @@ separator is present in the retained 80-character label and the prefix has no
 `?` characters, which can represent characters replaced during sanitization.
 A labeled job looks up its own profile first, then its repository's profile if
 its label names one. The legacy lookup falls back to the bare command profile if neither is
-available, including for profiles from before labels were part of the key. The
-signature is the program name and up to two plain arguments, with directories
-stripped.
+available, including for profiles from before labels were part of the key. A
+repository or bare command profile is borrowed: it can lower a labeled job's
+memory reservation below the cold default but never raise it above. Its CPU and
+runtime are used as they are. The signature is the program name and up to two
+plain arguments, with directories stripped.
 
 Each profile retains the largest memory and per-interval CPU peaks from its
 five most recent successful observations, plus the longest successful runtime.
