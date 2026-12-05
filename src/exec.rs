@@ -216,7 +216,7 @@ fn queued_line(position: usize, need: u64, reason: WaitReason) -> String {
             "queued for memory (position {position}, needs {:.1} GB)",
             gib(need)
         ),
-        WaitReason::Tight | WaitReason::Frozen | WaitReason::Measuring | WaitReason::Cpu { .. } => {
+        WaitReason::Tight | WaitReason::Frozen | WaitReason::Measuring => {
             format!("queued (position {position}): {reason}")
         }
         _ => format!(
@@ -664,17 +664,11 @@ fn release(pid: i32, elapsed: Duration) -> (i32, Option<Completion>) {
             return (1, None);
         }
     }
-    let ns = |t: libc::timeval| {
-        (t.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add((t.tv_usec as u64).saturating_mul(1000))
-    };
     let stats = Completion {
         elapsed_ms: elapsed
             .as_nanos()
             .div_ceil(1_000_000)
             .clamp(1, u128::from(u64::MAX)) as u64,
-        cpu_ns: ns(usage.ru_utime).saturating_add(ns(usage.ru_stime)),
         peak_bytes: usage.ru_maxrss.max(0) as u64,
         completed: false,
     };

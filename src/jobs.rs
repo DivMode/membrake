@@ -1011,16 +1011,10 @@ pub fn session_of(agent: &Regex, pid: i32) -> i32 {
 
 pub(crate) struct GroupUsage {
     pub bytes: u64,
-    pub cpu_ns: Option<u64>,
-    pub measured_at: f64,
     pub stopped: bool,
 }
 
-fn cpu_nanos(ri: &libc::rusage_info_v2) -> u64 {
-    ri.ri_user_time + ri.ri_system_time + ri.ri_child_user_time + ri.ri_child_system_time
-}
-
-/// Footprint and cumulative CPU time of group `pgid`, or None if it is gone or the
+/// Footprint of group `pgid`, or None if it is gone or the
 /// kernel could not list it, or if its leader is no longer the process that started at
 /// `leader_start_us`: a pgid is only ever measured as the group it was when it was chosen.
 /// Allocation-free once `insp` is warm.
@@ -1052,30 +1046,21 @@ fn read_group_usage(
     read: impl Fn(i32) -> Option<libc::rusage_info_v2>,
     still_live: impl Fn(&Seen) -> bool,
 ) -> GroupUsage {
-    // Read counters before validating process identities. A member already in a
-    // parent's reaped-child total cannot still be live after the reads. Drop that
-    // member's own contribution without dropping the surviving counters.
+    // Read footprints before validating process identities: a member that exited or changed
+    // during the reads is dropped.
     let mut bytes = 0u64;
-    let mut cpu_ns: Option<u64> = None;
     let mut stopped = false;
     readings.clear();
     readings.extend(members.iter().map(|m| read(m.pid)));
-    let measured_at = crate::signals::uptime();
     for (m, ri) in members.iter().zip(readings) {
         if still_live(m) {
             stopped |= m.stopped;
             if let Some(ri) = ri {
                 bytes = bytes.saturating_add(ri.ri_phys_footprint);
-                cpu_ns = Some(cpu_ns.unwrap_or(0).saturating_add(cpu_nanos(ri)));
             }
         }
     }
-    GroupUsage {
-        bytes,
-        cpu_ns,
-        measured_at,
-        stopped,
-    }
+    GroupUsage { bytes, stopped }
 }
 
 /// Why group `pgid` must not be killed right now, or None if the full rules still allow it.
@@ -1130,38 +1115,6 @@ pub fn uid_of(name: &str) -> Result<u32, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_worker_reaped_during_the_reads_cannot_count_twice() {
-        let member = |pid, ppid| Seen {
-            pid,
-            ppid,
-            pgid: 10,
-            uid: 501,
-            start_us: pid as u64,
-            zombie: false,
-            stopped: false,
-        };
-        let group = [member(11, 10), member(10, 1)];
-        let read = |pid| {
-            // The worker was read while alive, then reaped before its parent's read.
-            let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
-            if pid == 11 {
-                ri.ri_user_time = 8_000_000_000;
-            } else {
-                ri.ri_child_user_time = 8_000_000_000;
-            }
-            Some(ri)
-        };
-        assert_eq!(
-            read_group_usage(&group, &mut Vec::new(), read, |m| m.pid == 10).cpu_ns,
-            Some(8_000_000_000),
-            "retain the parent's counter during worker churn"
-        );
-        assert_eq!(
-            read_group_usage(&group[1..], &mut Vec::new(), read, |_| true).cpu_ns,
-            Some(8_000_000_000)
-        );
-    }
     use crate::testutil::fault;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};

@@ -4,7 +4,7 @@
 //! ```text
 //! client -> daemon   REQUEST  v1  <label>  <signature>  [first-attempt unix micros  [class]]
 //!                    STARTED  <pgid>
-//!                    DONE     <exit code>  [elapsed ms, cpu ns, peak bytes, [complete]]
+//!                    DONE     <exit code>  [elapsed ms, 0, peak bytes, [complete]]
 //! daemon -> client   QUEUED   <position>  <need in bytes>  <reason>  (whenever any changes, and
 //!                                                             at least every `KEEP_ALIVE`)
 //!                    GO
@@ -12,7 +12,9 @@
 //! ```
 //!
 //! Reasons are `tight`, `frozen`, `behind`, or `cap` followed by used, reserved and cap bytes.
-//! A three-field `QUEUED` from an older daemon has an unspecified reason.
+//! A three-field `QUEUED` from an older daemon has an unspecified reason, and its CPU reason
+//! (`behind` followed by `cpu`) reads as `behind`. The third field of `DONE` once carried CPU
+//! time; it is sent as 0 and ignored, so clients and daemons of either age still agree.
 //!
 //! Waiting clients receive regular QUEUED updates. The daemon publishes sampling
 //! liveness separately, so a full socket backlog does not impose a request deadline.
@@ -162,7 +164,6 @@ fn labeled_signature(signature: &str) -> Option<(&str, &str)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub elapsed_ms: u64,
-    pub cpu_ns: u64,
     pub peak_bytes: u64,
     pub completed: bool,
 }
@@ -218,9 +219,8 @@ impl Message {
             Message::Started(pgid) => format!("STARTED\t{pgid}\n"),
             Message::Done(code, None) => format!("DONE\t{code}\n"),
             Message::Done(code, Some(stats)) => format!(
-                "DONE\t{code}\t{}\t{}\t{}{}\n",
+                "DONE\t{code}\t{}\t0\t{}{}\n",
                 stats.elapsed_ms,
-                stats.cpu_ns,
                 stats.peak_bytes,
                 if stats.completed { "\tcomplete" } else { "" }
             ),
@@ -268,8 +268,11 @@ impl Message {
                     };
                     Some(Completion {
                         elapsed_ms: value(Some(elapsed))?.max(1),
-                        cpu_ns: value(fields.next())?,
-                        peak_bytes: value(fields.next())?,
+                        // Once CPU time; ignored.
+                        peak_bytes: {
+                            value(fields.next())?;
+                            value(fields.next())?
+                        },
                         completed: fields.next() == Some("complete"),
                     })
                 } else {
@@ -320,13 +323,6 @@ impl Reply {
                         use std::fmt::Write as _;
                         let _ = write!(line, "\tcap\t{used}\t{reserved}\t{cap}");
                     }
-                    WaitReason::Cpu { committed, budget } => {
-                        // An older client reads "behind" and stays queued. An unknown
-                        // reason would make it treat the daemon as unavailable and start.
-                        use std::fmt::Write as _;
-                        // Keep the former requested-CPU field for clients on the old format.
-                        let _ = write!(line, "\tbehind\tcpu\t{committed}\t0\t{budget}");
-                    }
                 }
                 line.push('\n');
                 line
@@ -348,14 +344,6 @@ impl Reply {
                     Some("frozen") => WaitReason::Frozen,
                     Some("behind") => match fields.next() {
                         Some("measuring") => WaitReason::Measuring,
-                        Some("cpu") => {
-                            let committed = fields.next()?.parse().ok()?;
-                            fields.next()?;
-                            WaitReason::Cpu {
-                                committed,
-                                budget: fields.next()?.parse().ok()?,
-                            }
-                        }
                         _ => WaitReason::Behind,
                     },
                     Some("cap") => WaitReason::Cap {
@@ -475,7 +463,6 @@ mod tests {
                 0,
                 Some(Completion {
                     elapsed_ms: 5,
-                    cpu_ns: 2_000_000,
                     peak_bytes: 4096,
                     completed: false,
                 }),
@@ -484,7 +471,6 @@ mod tests {
                 0,
                 Some(Completion {
                     elapsed_ms: 5,
-                    cpu_ns: 2_000_000,
                     peak_bytes: 4096,
                     completed: true,
                 }),
@@ -492,6 +478,18 @@ mod tests {
         ] {
             assert_eq!(Message::parse(m.line().trim_end()), Ok(m));
         }
+        // An older client still sends its CPU time in the third field.
+        assert_eq!(
+            Message::parse("DONE\t0\t5\t2000000\t4096\tcomplete"),
+            Ok(Message::Done(
+                0,
+                Some(Completion {
+                    elapsed_ms: 5,
+                    peak_bytes: 4096,
+                    completed: true,
+                })
+            ))
+        );
         for r in [
             Reply::Queued {
                 position: 3,
@@ -530,10 +528,6 @@ mod tests {
                 reserved: 8 * (1 << 30),
                 cap: 48 * (1 << 30),
             },
-            WaitReason::Cpu {
-                committed: 18000,
-                budget: 24000,
-            },
         ] {
             let reply = Reply::Queued {
                 position: 1,
@@ -548,6 +542,15 @@ mod tests {
                 position: 2,
                 need: 1 << 30,
                 reason: WaitReason::Unspecified,
+            })
+        );
+        // An older daemon's CPU reason.
+        assert_eq!(
+            Reply::parse("QUEUED\t1\t1073741824\tbehind\tcpu\t18000\t0\t24000"),
+            Some(Reply::Queued {
+                position: 1,
+                need: 1 << 30,
+                reason: WaitReason::Behind,
             })
         );
         for bad in ["QUEUED\t1\t1\tcap", "QUEUED\t1\t1\tcap\t2\tx\t4"] {

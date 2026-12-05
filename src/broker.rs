@@ -155,20 +155,11 @@ impl Core {
                 let peak = r.peak.max(completion.map_or(0, |stats| stats.peak_bytes));
                 let complete = exit == Some(0) && completion.is_some_and(|stats| stats.completed);
                 let changed = if complete {
-                    let cpu = r.measured_cpu().or_else(|| {
-                        completion.map(|stats| {
-                            let machine =
-                                std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-                            let cores =
-                                stats.cpu_ns.div_ceil(stats.elapsed_ms.saturating_mul(1000));
-                            cores.min(u64::from(machine) * 1000) as u32
-                        })
-                    });
                     let runtime = completion.map(|stats| stats.elapsed_ms);
-                    if peak == 0 && cpu.is_none() && runtime.is_none() {
+                    if peak == 0 && runtime.is_none() {
                         return Some((released, None));
                     }
-                    Arc::make_mut(&mut self.sizes).record_usage(&r.signature, peak, cpu, runtime);
+                    Arc::make_mut(&mut self.sizes).record_usage(&r.signature, peak, runtime);
                     true
                 } else {
                     peak > 0 && Arc::make_mut(&mut self.sizes).raise_peak(&r.signature, peak)
@@ -479,13 +470,6 @@ impl Broker {
     /// Loads what was learned, binds the socket and starts the threads that serve it and write
     /// its files. The daemon can keep braking if the queue cannot start.
     pub fn start(opts: Options) -> Result<Broker, String> {
-        Self::start_with_cpu_headroom(opts, crate::queue::DEFAULT_CPU_HEADROOM_PERCENT)
-    }
-
-    pub(crate) fn start_with_cpu_headroom(
-        opts: Options,
-        cpu_headroom_percent: u32,
-    ) -> Result<Broker, String> {
         let mut log = Vec::new();
         let sizes_path = opts.state_dir.join(SIZES_FILE);
         let sizes = match fs::read_to_string(&sizes_path) {
@@ -535,7 +519,7 @@ impl Broker {
         let listener = bind(&opts.socket)?;
         raise_descriptor_limit();
         let core = Arc::new(Mutex::new(Core {
-            sched: Scheduler::with_cpu_headroom(cpu_headroom_percent),
+            sched: Scheduler::new(),
             sizes: Arc::new(sizes),
             log,
             lost_notes: 0,
@@ -649,11 +633,6 @@ impl Broker {
             core.sched.observe(*id, usage.bytes, now);
             if usage.stopped {
                 core.sched.restart_plateau(*id);
-            }
-            if let Some(cpu) = usage.cpu_ns {
-                // Pressure actions can wait through a kill grace before the counters are read.
-                core.sched
-                    .observe_cpu(*id, cpu, usage.stopped, usage.measured_at);
             }
         }
     }
@@ -1792,7 +1771,7 @@ mod tests {
     #[test]
     fn clients_that_fit_get_go_on_arrival_without_another_sample() {
         let (mut broker, socket, dir) = broker("arrival", false);
-        give_test_signature_a_cpu_estimate(&broker);
+        give_test_signature_an_estimate(&broker);
         broker.tick(&reading(signals::uptime(), 80), false, false);
         assert_eq!(broker.scheduled(), 1);
         let mut first = Client::connect(&socket);
@@ -1825,7 +1804,7 @@ mod tests {
     #[test]
     fn a_sample_admits_and_logs_every_client_that_fits() {
         let (mut broker, socket, dir) = broker("batch", false);
-        give_test_signature_a_cpu_estimate(&broker);
+        give_test_signature_an_estimate(&broker);
         let mut first = Client::connect(&socket);
         first.request("first");
         assert!(first.next().starts_with("QUEUED\t1\t"));
@@ -1850,16 +1829,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn give_test_signature_a_cpu_estimate(broker: &Broker) {
+    fn give_test_signature_an_estimate(broker: &Broker) {
         let mut core = lock(&broker.core);
-        core.sched = Scheduler::with_cpu_budget(8000);
-        Arc::make_mut(&mut core.sizes).record_usage("sig", crate::queue::GIB, Some(1000), None);
+        Arc::make_mut(&mut core.sizes).record("sig", crate::queue::GIB);
     }
 
     #[test]
     fn one_cold_request_per_signature_runs_until_done_teaches_its_siblings() {
         let (mut broker, socket, dir) = broker("cold-siblings", false);
-        lock(&broker.core).sched = Scheduler::with_cpu_budget(24_000);
         let mut siblings: Vec<_> = (0..10)
             .map(|i| {
                 let mut client = Client::connect(&socket);
@@ -1926,7 +1903,6 @@ mod tests {
     #[test]
     fn a_failed_cold_run_or_disconnect_without_usage_lets_the_next_sibling_measure() {
         let (mut broker, socket, dir) = broker("cold-retry", false);
-        lock(&broker.core).sched = Scheduler::with_cpu_budget(8_000);
         let now = signals::uptime();
         broker.tick(&reading(now, 80), false, false);
 
@@ -2355,8 +2331,8 @@ mod tests {
             for key in [signature, wire::signature(&argv, Some("repo: retry"))] {
                 let demand = core.sizes.demand(&key);
                 assert_eq!(
-                    (demand.bytes, demand.millicores, demand.runtime_ms),
-                    (Some(4096), Some(800), Some(10)),
+                    (demand.bytes, demand.runtime_ms),
+                    (Some(4096), Some(10)),
                     "{key}"
                 );
             }
@@ -2422,7 +2398,7 @@ mod tests {
             let mut core = lock(&core);
             let sizes = Arc::make_mut(&mut core.sizes);
             for peak in [8192, 2048, 3072, 4096, 5120] {
-                sizes.record_usage(&key, peak, Some(800), Some(20));
+                sizes.record_usage(&key, peak, Some(20));
             }
             sizes.render()
         };
@@ -2455,10 +2431,7 @@ mod tests {
             let core = lock(&core);
             for key in [&key, &sibling] {
                 let demand = core.sizes.demand(key);
-                assert_eq!(
-                    (demand.bytes, demand.millicores, demand.runtime_ms),
-                    (Some(16384), Some(800), Some(20)),
-                );
+                assert_eq!((demand.bytes, demand.runtime_ms), (Some(16384), Some(20)),);
             }
             assert_eq!(core.sizes.len(), 2);
             for row in core.sizes.render().lines() {
@@ -2577,13 +2550,10 @@ mod tests {
             f.running.first().is_some_and(|r| r.pgid > 1 && r.peak > 0)
         });
         let core = Arc::clone(&broker.core);
-        tick_until(&mut broker, &mut time, 80, || {
-            lock(&core).sched.running()[0].measured_cpu().is_some()
-        });
         honest.send("DONE\t0\t1\t0\t0\tcomplete\n");
         tick_until(&mut broker, &mut time, 80, || {
             let demand = lock(&core).sizes.demand("sig");
-            demand.bytes.is_some() && demand.millicores.is_some()
+            demand.bytes.is_some()
         });
 
         let mut liar = Client::connect(&socket);
@@ -2826,15 +2796,14 @@ mod tests {
         let (broker, socket, dir) = broker("socket-clock", false);
         {
             let mut core = lock(&broker.core);
-            core.sched = Scheduler::with_cpu_budget(4000);
             let sizes = Arc::make_mut(&mut core.sizes);
-            for (name, gib, cpu, runtime) in [
-                ("watch", 8, 2000, None),
-                ("blocker", 16, 1000, Some(10_000)),
-                ("head", 22, 2000, None),
-                ("late", 1, 1000, Some(500)),
+            for (name, gib, runtime) in [
+                ("watch", 8, None),
+                ("blocker", 16, Some(10_000)),
+                ("head", 22, None),
+                ("late", 1, Some(500)),
             ] {
-                sizes.record_usage(name, gib << 30, Some(cpu), runtime);
+                sizes.record_usage(name, gib << 30, runtime);
             }
             core.sched.enqueue(
                 1,

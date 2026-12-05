@@ -53,7 +53,7 @@ enum Command {
     /// root to act on other users' jobs; only one instance may run at a time.
     ///
     /// Also serves the queue: `membrake exec` asks for its turn on the socket (--socket) and
-    /// the daemon starts each command based on memory and running jobs' CPU commitments.
+    /// the daemon starts each command when its expected memory fits.
     Run(RunArgs),
     /// Show the live signals, the frozen jobs and the next candidates
     ///
@@ -63,12 +63,12 @@ enum Command {
     ///
     /// Nothing is signalled. The candidate jobs are the ones recorded in the file.
     Replay(ReplayArgs),
-    /// Queue a command for memory and CPU admission
+    /// Queue a command for memory admission
     ///
     /// Asks the daemon (`membrake run`) for a turn, waits for the go-ahead, runs the command
     /// at the caller's priority in a process group of its own, and exits
     /// with its exit code (128 plus the signal if it died of one). The daemon starts a command
-    /// when its expected memory fits and running jobs commit less than the CPU budget.
+    /// when its expected memory fits.
     /// Below the freeze tier, tight memory allows the first job to start and lets jobs
     /// smaller than the freeze minimum use spare capacity. Frozen jobs stop admissions.
     /// If the queue is unavailable the client exits with an error. A queued client whose
@@ -128,14 +128,6 @@ struct RunArgs {
     /// Seconds between SIGTERM and SIGKILL when a kill is not an emergency
     #[arg(long, value_name = "SECONDS", default_value_t = 5.0)]
     term_seconds: f64,
-    /// Percentage of logical CPU cores subtracted from the soft admission budget
-    #[arg(
-        long,
-        value_name = "PERCENT",
-        value_parser = clap::value_parser!(u32).range(0..100),
-        default_value_t = membrake::queue::DEFAULT_CPU_HEADROOM_PERCENT
-    )]
-    cpu_headroom_percent: u32,
     /// Where frozen jobs are recorded so a restart can resume them
     #[arg(long, value_name = "DIR", default_value = "/var/db/membrake")]
     state_dir: PathBuf,
@@ -266,7 +258,6 @@ fn run(a: RunArgs, uid: u32, euid: u32) -> Result<(), String> {
         rules: rule_args,
         dry_run,
         term_seconds,
-        cpu_headroom_percent,
         state_dir,
         log_dir,
         on_event,
@@ -315,7 +306,6 @@ fn run(a: RunArgs, uid: u32, euid: u32) -> Result<(), String> {
             policy: policy(&policy_args)?,
             rules,
             term_seconds,
-            cpu_headroom_percent,
             on_event,
         })
     };
