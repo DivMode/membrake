@@ -135,7 +135,6 @@ fn steady_loop_with_a_frozen_group_does_not_allocate() {
         },
         rules,
         term_seconds: 1.0,
-        cpu_headroom_percent: membrake::queue::DEFAULT_CPU_HEADROOM_PERCENT,
         on_event: None,
     };
     let mut runner = Runner::new(
@@ -206,7 +205,6 @@ fn steady_loop_with_the_queue_and_no_clients_does_not_allocate() {
         policy: Policy::default(),
         rules: Rules::new(&[], &[], vec![], vec![], unsafe { libc::getpgrp() }).unwrap(),
         term_seconds: 1.0,
-        cpu_headroom_percent: membrake::queue::DEFAULT_CPU_HEADROOM_PERCENT,
         on_event: None,
     };
     let mut runner = Runner::new(
@@ -316,7 +314,6 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
         policy: Policy::default(),
         rules: Rules::new(&[], &[], vec![], vec![], unsafe { libc::getpgrp() }).unwrap(),
         term_seconds: 1.0,
-        cpu_headroom_percent: membrake::queue::DEFAULT_CPU_HEADROOM_PERCENT,
         on_event: None,
     };
     let mut runner = Runner::new(

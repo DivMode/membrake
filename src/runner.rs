@@ -146,7 +146,6 @@ pub struct RunOptions {
     pub rules: Rules,
     /// Grace between SIGTERM and SIGKILL for a non-emergency kill.
     pub term_seconds: f64,
-    pub cpu_headroom_percent: u32,
     pub on_event: Option<String>,
 }
 
@@ -350,14 +349,11 @@ fn run_loop<S: SignalSource>(
     r.rec.event(wall, "start", &start);
     if let Some(socket) = &location.socket {
         // The brake keeps working if the queue cannot start.
-        match Broker::start_with_cpu_headroom(
-            broker::Options {
-                socket: socket.clone(),
-                state_dir: location.state_dir.clone(),
-                dry_run: location.dry_run,
-            },
-            r.opts.cpu_headroom_percent,
-        ) {
+        match Broker::start(broker::Options {
+            socket: socket.clone(),
+            state_dir: location.state_dir.clone(),
+            dry_run: location.dry_run,
+        }) {
             Ok(queue) => r.serve_queue(queue),
             Err(e) => r.rec.event(
                 signals::wall(),
@@ -1133,7 +1129,6 @@ mod tests {
             policy: Policy::default(),
             rules: Rules::new(&[], &[], vec![], vec![], 0).unwrap(),
             term_seconds: 1.0,
-            cpu_headroom_percent: crate::queue::DEFAULT_CPU_HEADROOM_PERCENT,
             on_event: None,
         };
         let state = State::open(&dir.join("state")).unwrap();
@@ -1275,7 +1270,6 @@ mod tests {
             // tests as a build user with such a uid, and the kill is judged by the rules.
             rules: Rules::new(&[], &[], vec![], vec![unsafe { libc::getuid() }], 0).unwrap(),
             term_seconds: 1.0,
-            cpu_headroom_percent: crate::queue::DEFAULT_CPU_HEADROOM_PERCENT,
             on_event: None,
         };
         let state = State::open(&dir.join("state")).unwrap();

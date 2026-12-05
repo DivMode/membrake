@@ -2343,10 +2343,10 @@ fn queue_a_simulated_daemon_admits_and_completes_500_concurrent_clients() {
                             "unexpected GO for client {i}"
                         );
                         *went = true;
-                        // As `membrake exec` reports it: exit code, elapsed ms, CPU ns and
+                        // As `membrake exec` reports it: exit code, elapsed ms, an unused 0 and
                         // peak bytes, so the burst's command is learned as small after one run.
                         stream
-                            .write_all(b"DONE\t0\t5\t1000000\t1048576\tcomplete\n")
+                            .write_all(b"DONE\t0\t5\t0\t1048576\tcomplete\n")
                             .unwrap();
                     }
                     _ => panic!("client {i}: {line}"),
@@ -2359,12 +2359,8 @@ fn queue_a_simulated_daemon_admits_and_completes_500_concurrent_clients() {
         complete
     };
     wait_until("500 requests queued at once", 20, || read(false) == 500);
-    // A learned one-core job starts while committed cores are below the budget (this
-    // host's cores less the default headroom), so a small CI runner needs more rounds.
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
-    let share = 100 - u64::from(membrake::queue::DEFAULT_CPU_HEADROOM_PERCENT);
-    let at_once = (cores * share).div_ceil(100).max(1);
-    let deadline = 10 + 500u64.div_ceil(at_once) / 5;
+    // Once the first run has taught the queue the command's size, the rest fit at once.
+    let deadline: u64 = 20;
     // Calm readings for the whole wait: the broker admits only on fresh samples.
     script.calm(u32::try_from(deadline + 5).unwrap());
     wait_until("500 go-aheads and completed requests", deadline, || {
@@ -2724,7 +2720,8 @@ exec "$1" exec --socket "$2" --label expired --run-timeout 1s -- /bin/sh "$3/slo
 }
 
 /// `status` shows the learned cap and the memory in use, who waits (with place, session,
-/// label and need) and what runs. CPU alone holds a request even on calm samples.
+/// label and need) and what runs. A running job learned to need more than the cap holds a
+/// request even on calm samples.
 #[test]
 fn queue_status_lists_the_waiting_and_the_admitted() {
     let dir = scratch("qstat");
@@ -2733,12 +2730,11 @@ fn queue_status_lists_the_waiting_and_the_admitted() {
     script.tight(10);
     let (state, log) = (dir.join("state"), dir.join("log"));
     fs::create_dir_all(&state).unwrap();
-    let full_machine = std::thread::available_parallelism().map_or(1, |n| n.get()) * 1000;
     let ran = marker_file(&dir, "beta-ran");
     let signature = membrake::wire::signature(&["sleep".into(), "300".into()], Some("alpha"));
     fs::write(
         state.join("sizes.tsv"),
-        format!("{signature}\t1\t1\t{full_machine}\n"),
+        format!("{signature}\t{}\t1\n", 1u64 << 40),
     )
     .unwrap();
     let daemon = queue_daemon(&script, &dir, &socket, NOTHING);
@@ -2760,7 +2756,7 @@ fn queue_status_lists_the_waiting_and_the_admitted() {
     );
     waiting.wait_said("position 2)");
     script.calm(3);
-    waiting.wait_said("position 1): CPU budget");
+    waiting.wait_said("position 1): memory over the cap");
     daemon.wait_samples(&log, 13);
     // The status file is written by a thread of its own, behind the sample that changed it.
     wait_until(
@@ -2794,9 +2790,9 @@ fn queue_status_lists_the_waiting_and_the_admitted() {
         "{queue}"
     );
     assert!(
-        queue
-            .lines()
-            .any(|l| l.contains("waiting   #1") && l.contains("beta") && l.contains("[CPU budget")),
+        queue.lines().any(|l| l.contains("waiting   #1")
+            && l.contains("beta")
+            && l.contains("[memory over the cap")),
         "{queue}"
     );
     assert!(!Path::new(&ran).exists());
@@ -3053,7 +3049,7 @@ fn queue_cap_when(state: &Path, daemon: &Daemon, ready: impl Fn(u64) -> bool) ->
 }
 
 #[test]
-fn queue_learns_cpu_from_a_successful_command_between_samples() {
+fn queue_learns_from_a_successful_command_between_samples() {
     let dir = scratch("qshort");
     let socket = queue_socket("short");
     let state = dir.join("state");
@@ -3070,13 +3066,13 @@ fn queue_learns_cpu_from_a_successful_command_between_samples() {
         &["/usr/bin/true"],
     );
     assert_eq!(short.code(), Some(0));
-    wait_until("a CPU profile for the completed command", 10, || {
+    wait_until("a profile for the completed command", 10, || {
         fs::read_to_string(state.join("sizes.tsv"))
             .ok()
             .is_some_and(|text| {
                 let key = membrake::wire::signature(&["/usr/bin/true".into()], Some("quick"));
                 let demand = membrake::sizes::Sizes::parse(&text).0.demand(&key);
-                demand.millicores.is_some() && demand.bytes.is_some() && demand.runtime_ms.is_some()
+                demand.bytes.is_some() && demand.runtime_ms.is_some()
             })
     });
     assert!(daemon.terminate().success());

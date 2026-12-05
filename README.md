@@ -427,7 +427,6 @@ membrake replay samples.tsv    # run a recording back through the policy
 | `--never REGEX` | agents, terminals | Never touch matching jobs (adds to the built-in list) |
 | `--min-job-gb GB` | `1` | Ignore jobs smaller than this |
 | `--settle-seconds S` | `10` | Spacing between freezes, resumes and kills |
-| `--cpu-headroom-percent PERCENT` | `20` | Share of logical cores subtracted from the soft CPU budget, which has a one-core minimum |
 | `--max-freeze-minutes M` | `15` | Allow an overdue kill of an unqueued job, or the resume of an admitted one, once a freeze arm fully trips |
 | `--term-seconds S` | `5` | Grace between `SIGTERM` and `SIGKILL` (none at the cliff) |
 | `--on-event CMD` | — | Run on every freeze, resume and kill, with `MEMBRAKE_*` variables |
@@ -453,7 +452,8 @@ The brake deals with memory that has already run short. The queue keeps heavy
 commands from starting into a machine that has no room for them, so the brake
 has less to do. Run a heavy command (a type-check, a test run, a build) as
 `membrake exec -- <command>`. The daemon uses the command's estimated memory
-and the running jobs' CPU commitments to decide when to start it.
+to decide when to start it. It does not hold anything back for CPU: membrake
+guards memory, and CPU contention alone never delays a command.
 
 ```sh
 membrake exec -- bun run test
@@ -536,7 +536,7 @@ conditions:
   hold no frozen job. With nothing running, the head can start even while
   memory is tight or its estimate exceeds the cap. While memory is tight with
   another job running, a request estimated below `--min-job-gb` may pass a held
-  head if it fits the memory cap and CPU budget. An unresolved stop record
+  head if it fits the memory cap. An unresolved stop record
   holds admission for up to 300 s while the brake continues trying to resume it.
 - `background + reserved + need < cap`. Background is the last 5 s of
   measured memory in use, less the admitted footprints measured with each
@@ -561,15 +561,6 @@ conditions:
   may come from a larger run of the same signature, such as a full suite
   where this label runs one test file. A borrowed reservation at the cold
   default counts as cold.
-- CPU budget defaults to 80% of logical cores, with a minimum of one core.
-  `--cpu-headroom-percent` sets the budget as a share below the machine's core
-  count. A request may start while running jobs commit fewer cores than the
-  budget, regardless of its own CPU demand. A new signature starts with up to
-  two committed cores. A learned signature starts with its peak demand. After
-  a job has 10 s of CPU samples, its commitment is the highest per-interval
-  demand observed over the last 10 s. Commitments have a one-core minimum and
-  are capped at the budget. Starting a job can take the total over the budget
-  and slow the running jobs.
 
 Use `membrake exec --class ci -- <command>` for CI jobs. Waiting CI jobs go
 ahead of other waiting jobs, in arrival order within each class. The class
@@ -583,7 +574,7 @@ gets priority. EASY backfilling lets a request behind it start if it fits now an
 its learned runtime, plus a margin of 25% or 250 ms (whichever is greater), puts
 its predicted completion before or at the head's earliest estimated start.
 If no credible completion gives the head a start time, a backfill must fit the
-current commitments and leave room for the head. When deciding which running
+current memory reservations and leave room for the head. When deciding which running
 jobs could share that room with the head, the scheduler uses 125% of each
 job's measured peak. It budgets the current charge for each of those jobs.
 
@@ -618,19 +609,18 @@ A labeled job looks up its own profile first, then its repository's profile if
 its label names one. The legacy lookup falls back to the bare command profile if neither is
 available, including for profiles from before labels were part of the key. A
 repository or bare command profile is borrowed: it can lower a labeled job's
-memory reservation below the cold default but never raise it above. Its CPU and
-runtime are used as they are. The signature is the program name and up to two
+memory reservation below the cold default but never raise it above. Its runtime
+is used as it is. The signature is the program name and up to two
 plain arguments, with directories stripped.
 
-Each profile retains the largest memory and per-interval CPU peaks from its
+Each profile retains the largest memory peak from its
 five most recent successful observations, plus the longest successful runtime.
 A run can only raise an existing memory estimate if it timed out, failed, was
 interrupted, or lacks an explicit clean completion. It leaves the sample window
 intact, and its higher peak ages out after five subsequent successful memory
-samples. CPU peaks use the elapsed time between counter measurements and are
-capped at the machine's logical core count. The client reports its child's CPU
-time, maximum RSS and elapsed time in `DONE`, using `wait4`. Up to 1000 profiles
-live in `sizes.tsv`.
+samples. The client reports its child's maximum RSS and elapsed time in `DONE`,
+using `wait4`. Up to 1000 profiles live in `sizes.tsv`; files written when
+profiles also held CPU peaks still load, and those columns are ignored.
 
 Each footprint sample sums the admitted command's own process group and live
 descendants in other groups. A group that is the root of another running

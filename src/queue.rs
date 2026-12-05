@@ -1,5 +1,5 @@
-//! Memory and CPU admission from measured background use and whole-job reservations.
-//! Requests behind the head can backfill within the current budget. Once the head has waited
+//! Memory admission from measured background use and whole-job reservations.
+//! Requests behind the head can backfill within the current cap. Once the head has waited
 //! one minute, backfills must preserve its chance to start while memory is calm.
 
 use std::collections::VecDeque;
@@ -24,14 +24,10 @@ const FRESH_SAMPLE_SECONDS: f64 = 2.5;
 const EXCLUSIVE_WAIT_SECONDS: f64 = 600.0;
 const HEAD_PRIORITY_WAIT_SECONDS: f64 = 60.0;
 const STALL_WAIT_SECONDS: f64 = 10.0 * 60.0;
-const CPU_WINDOW_SECONDS: f64 = 10.0;
 const COLD_PLATEAU_SECONDS: f64 = 30.0;
 /// Readings a plateau needs inside its window (the sampler runs once a second), so a gap in
 /// sampling cannot pass for a flat peak.
 const COLD_PLATEAU_SAMPLES: usize = 20;
-/// Set the soft admission budget below the machine's logical core count by this share.
-pub const DEFAULT_CPU_HEADROOM_PERCENT: u32 = 20;
-pub(crate) const MILLICORES: u32 = 1000;
 
 pub type Id = u64;
 
@@ -200,7 +196,6 @@ pub struct Running {
     pub waited: f64,
     /// Reservation at admission, also the limit used to identify unexpected growth.
     pub need: u64,
-    cpu_need: u32,
     cold: bool,
     exclusive: Option<ExclusiveAdmission>,
     /// Taken back from an earlier daemon, which may have let it run alone: one whose need is
@@ -219,62 +214,6 @@ pub struct Running {
     footprints: VecDeque<Footprint>,
     /// The peak when the plateau first qualified for a lower admission charge.
     plateau_peak: Option<NonZeroU64>,
-    cpu: Cpu,
-}
-
-#[derive(Clone, Debug)]
-struct Cpu {
-    last: Option<(f64, u64, bool)>,
-    peak: Option<u32>,
-    sampled_seconds: f64,
-    /// Candidates for the recent maximum, in time order and decreasing demand.
-    recent: VecDeque<(f64, u32)>,
-}
-
-impl Default for Cpu {
-    fn default() -> Self {
-        Self {
-            last: None,
-            peak: None,
-            sampled_seconds: 0.0,
-            // The live sampler runs once a second. Reserve a full window with room for jitter.
-            recent: VecDeque::with_capacity(16),
-        }
-    }
-}
-
-impl Cpu {
-    fn observe(&mut self, now: f64, nanos: u64, stopped: bool, machine_cpu: u32) {
-        if let Some((then, previous, was_stopped)) = self.last {
-            let elapsed = now - then;
-            if elapsed <= 0.0 {
-                return;
-            }
-            if !stopped && !was_stopped && nanos >= previous {
-                // Age the window only on a running reading: a frozen group keeps its
-                // commitment until it has been measured running again.
-                while self
-                    .recent
-                    .front()
-                    .is_some_and(|&(end, _)| now - end >= CPU_WINDOW_SECONDS)
-                {
-                    self.recent.pop_front();
-                }
-                let used = ((nanos - previous) as f64 / (1e6 * elapsed)).ceil() as u32;
-                let used = used.min(machine_cpu);
-                self.peak = Some(self.peak.unwrap_or(0).max(used));
-                self.sampled_seconds += elapsed;
-                // A newer reading stays in the window longer than any smaller or equal one.
-                while self.recent.back().is_some_and(|&(_, older)| older <= used) {
-                    self.recent.pop_back();
-                }
-                self.recent.push_back((now, used));
-            }
-            self.last = Some((now, nanos.max(previous), stopped));
-        } else {
-            self.last = Some((now, nanos, stopped));
-        }
-    }
 }
 
 fn with_margin(bytes: u64) -> u64 {
@@ -287,10 +226,6 @@ fn peak_grew(baseline: u64, peak: u64) -> bool {
 }
 
 impl Running {
-    pub(crate) fn measured_cpu(&self) -> Option<u32> {
-        self.cpu.peak
-    }
-
     /// Memory charged for admission. The brake ranks against `limit()`.
     fn reservation(&self, sample_time: f64) -> u64 {
         let measured = with_margin(self.peak);
@@ -323,17 +258,6 @@ impl Running {
         self.plateau_peak = None;
         let older = self.footprints.len().saturating_sub(1);
         self.footprints.drain(..older);
-    }
-
-    fn cores(&self, budget: u32) -> u32 {
-        if self.cpu.sampled_seconds < CPU_WINDOW_SECONDS {
-            return self.cpu_need;
-        }
-        self.cpu
-            .recent
-            .front()
-            .map_or(0, |&(_, used)| used)
-            .clamp(MILLICORES, budget)
     }
 
     pub(crate) fn limit(&self) -> ReservationLimit {
@@ -388,17 +312,12 @@ pub enum WaitReason {
         reserved: u64,
         cap: u64,
     },
-    Cpu {
-        committed: u32,
-        budget: u32,
-    },
     Behind,
 }
 
 impl std::fmt::Display for WaitReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gib = |bytes| bytes as f64 / GIB as f64;
-        let cores = |millicores| f64::from(millicores) / f64::from(MILLICORES);
         match *self {
             Self::Unspecified => Ok(()),
             Self::Tight => f.write_str("memory is tight"),
@@ -415,12 +334,6 @@ impl std::fmt::Display for WaitReason {
                 gib(used),
                 gib(reserved),
                 gib(cap)
-            ),
-            Self::Cpu { committed, budget } => write!(
-                f,
-                "CPU budget ({:.1} cores committed, {:.1} core budget)",
-                cores(committed),
-                cores(budget)
             ),
         }
     }
@@ -493,7 +406,6 @@ pub struct Scheduler {
     ram: u64,
     /// Background memory averaged over the last `USED_WINDOW`.
     used: u64,
-    cpu_budget: u32,
     /// Engine time of the latest admission decision, and the last sample's stop conditions.
     now: f64,
     tight: bool,
@@ -501,7 +413,6 @@ pub struct Scheduler {
     /// The last time memory was tight or the cap was probed: what the 60 s count runs from.
     quiet_since: f64,
     next_id: Id,
-    machine_cpu: u32,
     /// The head holding the turn and when it took it, even if the cap is probed up.
     exclusive_turn: Option<(Id, f64)>,
     sample_time: f64,
@@ -516,21 +427,6 @@ impl Default for Scheduler {
 
 impl Scheduler {
     pub fn new() -> Scheduler {
-        Self::with_cpu_headroom(DEFAULT_CPU_HEADROOM_PERCENT)
-    }
-
-    pub(crate) fn with_cpu_headroom(percent: u32) -> Scheduler {
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        let budget = cores * 100u32.saturating_sub(percent) * (MILLICORES / 100);
-        Self::with_cpu_capacity(budget.max(MILLICORES), cores * MILLICORES)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_cpu_budget(cpu_budget: u32) -> Scheduler {
-        Self::with_cpu_capacity(cpu_budget, cpu_budget)
-    }
-
-    fn with_cpu_capacity(cpu_budget: u32, machine_cpu: u32) -> Scheduler {
         Scheduler {
             waiting: Vec::new(),
             running: Vec::new(),
@@ -542,13 +438,11 @@ impl Scheduler {
             min_job_bytes: Policy::default().min_job_bytes,
             ram: 0,
             used: 0,
-            cpu_budget,
             now: 0.0,
             tight: false,
             frozen: false,
             quiet_since: 0.0,
             next_id: 0,
-            machine_cpu,
             exclusive_turn: None,
             sample_time: 0.0,
             measured_background: 0,
@@ -690,12 +584,6 @@ impl Scheduler {
         }
     }
 
-    pub(crate) fn observe_cpu(&mut self, id: Id, nanos: u64, stopped: bool, now: f64) {
-        if let Some(job) = self.running.iter_mut().find(|r| r.id == id) {
-            job.cpu.observe(now, nanos, stopped, self.machine_cpu);
-        }
-    }
-
     fn estimate(&self, job: &Waiting, learned: &dyn Fn(&str) -> Demand) -> Estimate {
         let demand = learned(&job.signature);
         let cold_default = (4 * GIB).max(self.cap.unwrap_or(0) / 8);
@@ -735,19 +623,6 @@ impl Scheduler {
         })
     }
 
-    fn cpu_need(&self, demand: Demand) -> u32 {
-        demand
-            .millicores
-            .map_or(2 * MILLICORES, |cpu| cpu.max(MILLICORES))
-            .min(self.cpu_budget)
-    }
-
-    fn cpu_committed(&self) -> u32 {
-        self.running
-            .iter()
-            .fold(0, |sum, job| sum.saturating_add(job.cores(self.cpu_budget)))
-    }
-
     fn reserved(&self) -> u64 {
         self.running.iter().fold(0, |sum, job| {
             sum.saturating_add(job.reservation(self.sample_time))
@@ -765,13 +640,11 @@ impl Scheduler {
         completions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
         let mut memory = self.reserved();
-        let mut cpu = self.cpu_committed();
         let mut left = self.running.len();
         for (end, job) in completions {
             left -= 1;
             memory = memory.saturating_sub(job.reservation(self.sample_time));
-            cpu = cpu.saturating_sub(job.cores(self.cpu_budget));
-            if left == 0 || self.fits(head_need, memory, cpu) {
+            if left == 0 || self.fits_memory(head_need, memory) {
                 return Some(end);
             }
         }
@@ -818,21 +691,14 @@ impl Scheduler {
     /// current charge and require backfills to fit now.
     fn fits_spare(&self, head_id: Id, head_need: u64, candidate: Estimate) -> bool {
         let mut memory = head_need.saturating_add(candidate.need);
-        let mut cpu = self.cpu_need(candidate.demand);
         for job in &self.running {
-            let cores = job.cores(self.cpu_budget);
             if job.backfill_for == Some(head_id)
-                || self.fits(head_need, with_margin(job.peak), cores)
+                || self.fits_memory(head_need, with_margin(job.peak))
             {
                 memory = memory.saturating_add(job.reservation(self.sample_time));
-                cpu = cpu.saturating_add(cores);
             }
         }
-        self.fits(memory, 0, cpu)
-    }
-
-    fn fits(&self, need: u64, reserved: u64, committed: u32) -> bool {
-        committed < self.cpu_budget && self.fits_memory(need, reserved)
+        self.fits_memory(memory, 0)
     }
 
     fn fits_memory(&self, need: u64, reserved: u64) -> bool {
@@ -872,7 +738,6 @@ impl Scheduler {
         out.used = self.used;
         refit(&mut out.waiting, self.waiting.len());
         let reserved = self.reserved();
-        let committed = self.cpu_committed();
         let mut head_seen = false;
         for (index, (w, place)) in self.waiting.iter().zip(&mut out.waiting).enumerate() {
             let position = index + 1;
@@ -890,14 +755,6 @@ impl Scheduler {
                 WaitReason::Tight
             } else if self.frozen {
                 WaitReason::Frozen
-            } else if !self.exclusive(estimate.need)
-                && self.exclusive_turn.is_none()
-                && committed >= self.cpu_budget
-            {
-                WaitReason::Cpu {
-                    committed,
-                    budget: self.cpu_budget,
-                }
             } else if self.cap.is_some() && !self.fits_memory(place.need, reserved) {
                 WaitReason::Cap {
                     used: self.used,
@@ -989,10 +846,7 @@ impl Scheduler {
             && now - self.quiet_since >= PROBE_AFTER
             && self
                 .next_for_admission(learned)
-                .is_some_and(|(_, estimate)| {
-                    self.cpu_committed() < self.cpu_budget
-                        && !self.fits_memory(estimate.need, self.reserved())
-                })
+                .is_some_and(|(_, estimate)| !self.fits_memory(estimate.need, self.reserved()))
         {
             self.cap = Some(
                 cap.saturating_add(percent(s.ram, PROBE_PERCENT))
@@ -1024,7 +878,6 @@ impl Scheduler {
             return;
         }
         let mut reserved = self.reserved();
-        let mut committed = self.cpu_committed();
         while let Some((head_at, estimate)) = self.next_for_admission(learned) {
             let head = &self.waiting[head_at];
             self.exclusive_turn = self
@@ -1044,7 +897,7 @@ impl Scheduler {
                 }
                 _ => None,
             };
-            let fits = |need| self.fits(need, reserved, committed);
+            let fits = |need| self.fits_memory(need, reserved);
             let head_fits =
                 (!self.tight || self.below_freeze_minimum(estimate)) && fits(estimate.need);
             let (at, estimate, backfill_for) =
@@ -1072,7 +925,7 @@ impl Scheduler {
                             }
                             let can_backfill = if self.tight {
                                 // A large head has no start time while tight. Small jobs may
-                                // still use capacity available under the cap and CPU budget.
+                                // still use capacity available under the cap.
                                 self.below_freeze_minimum(candidate)
                             } else if can_delay_head {
                                 true
@@ -1096,7 +949,6 @@ impl Scheduler {
             job.backfill_for = backfill_for;
             out.push(job.id);
             reserved = reserved.saturating_add(job.need);
-            committed = committed.saturating_add(job.cpu_need);
             if exclusive.is_some() {
                 self.exclusive_turn = None;
                 break;
@@ -1110,7 +962,6 @@ impl Scheduler {
         let Estimate {
             need, demand, cold, ..
         } = estimate;
-        let cpu_need = self.cpu_need(demand);
         let w = self.waiting.remove(at);
         if self.running.is_empty() {
             for job in &mut self.waiting {
@@ -1126,7 +977,6 @@ impl Scheduler {
             admitted: now,
             waited: (wall - w.since).max(0.0),
             need,
-            cpu_need,
             cold,
             exclusive: None,
             resumed: false,
@@ -1138,7 +988,6 @@ impl Scheduler {
             // Room for the baseline and a full window of one-second live samples.
             footprints: VecDeque::with_capacity(32),
             plateau_peak: None,
-            cpu: Cpu::default(),
         });
         let last = self.running.len() - 1;
         &mut self.running[last]
@@ -1207,11 +1056,9 @@ mod tests {
         at(time, 80)
     }
 
-    // Isolate memory and fairness in the older scenarios by assuming one core per job.
     fn memory(bytes: Option<u64>) -> Demand {
         Demand {
             bytes: bytes.or(Some(4 * GIB / 5)),
-            millicores: Some(MILLICORES),
             runtime_ms: None,
             borrowed: false,
         }
@@ -1268,7 +1115,7 @@ mod tests {
 
     #[test]
     fn a_command_is_admitted_when_there_is_room() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let a = ask(&mut q, 1, "a");
         assert_eq!(step(&mut q, &calm(0.0), &unknown), Some(a));
         assert_eq!(names(&q), ["a"]);
@@ -1279,95 +1126,6 @@ mod tests {
             GIB,
             "and a stranger is expected to need 1 GiB"
         );
-    }
-
-    #[test]
-    fn an_unmeasured_idle_watch_leaves_room_for_new_signatures() {
-        let mut q = Scheduler::with_cpu_budget(4 * MILLICORES);
-        let mut out = Vec::new();
-        let unknown = |_: &str| Demand::default();
-        let watch = ask(&mut q, 1, "watch");
-        q.step(&calm(0.0), &unknown, &mut out);
-        assert_eq!(out, [watch]);
-        q.observe_cpu(watch, 0, false, 1.0);
-        q.observe_cpu(watch, 0, false, 2.0);
-        let short = ask(&mut q, 2, "short-a");
-        let other = ask(&mut q, 3, "short-b");
-        let ready = |s: &str| {
-            if s == "watch" {
-                Demand::default()
-            } else {
-                Demand {
-                    bytes: Some(GIB),
-                    millicores: Some(2000),
-                    runtime_ms: None,
-                    borrowed: false,
-                }
-            }
-        };
-        q.step(&calm(2.0), &ready, &mut out);
-        assert_eq!(out, [short], "the idle watch keeps its bounded reservation");
-        q.release(short);
-        q.step(&calm(3.0), &ready, &mut out);
-        assert_eq!(out, [other]);
-    }
-
-    #[test]
-    fn the_oldest_waiter_is_not_overtaken_without_a_completion_estimate() {
-        let mut q = Scheduler::with_cpu_budget(3 * MILLICORES);
-        let mut out = Vec::new();
-        let learned = |s: &str| Demand {
-            bytes: Some(GIB),
-            millicores: Some(if s == "waiter" { 3 } else { 1 } * MILLICORES),
-            runtime_ms: None,
-            borrowed: false,
-        };
-        ask(&mut q, 1, "watch");
-        let first = ask(&mut q, 2, "first");
-        let second = ask(&mut q, 3, "second");
-        q.step(&calm(0.0), &learned, &mut out);
-        assert_eq!(out.len(), 3);
-        let waiter = ask(&mut q, 1, "waiter");
-        q.step(&calm(31.0), &learned, &mut out);
-        let newcomer = ask(&mut q, 4, "newcomer");
-        q.admit_now(31.0, 31.0, &learned, &mut out);
-        assert!(out.is_empty());
-        q.release(first).unwrap();
-        q.step(&calm(32.0), &learned, &mut out);
-        assert_eq!(out, [waiter]);
-        assert_eq!(q.waiting()[0].id, newcomer);
-        q.release(second).unwrap();
-        assert_eq!(step(&mut q, &calm(33.0), &learned), None);
-    }
-
-    #[test]
-    fn review4_peak_cpu_job_starts_beside_a_long_running_watch() {
-        let mut q = Scheduler::with_cpu_capacity(24000, 30000);
-        let learned = |name: &str| Demand {
-            bytes: Some(GIB),
-            millicores: Some(match name {
-                "watch" => 2000,
-                "build" => 30000,
-                _ => 1000,
-            }),
-            runtime_ms: None,
-            borrowed: false,
-        };
-        let watch = ask(&mut q, 1, "watch");
-        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(watch));
-        assert!(q.started(watch, 123, 7));
-        let build = ask(&mut q, 2, "build");
-        let small = ask(&mut q, 3, "small");
-        assert_eq!(
-            step(&mut q, &calm(3600.0), &learned),
-            Some(build),
-            "two committed cores leave the 30-core request free to start"
-        );
-        assert_eq!(q.cpu_committed(), 26000);
-        assert_eq!(q.waiting()[0].id, small);
-        q.release(build);
-        assert_eq!(step(&mut q, &calm(3601.0), &learned), Some(small));
-        assert_eq!(names(&q), ["watch", "small"]);
     }
 
     /// An oversized head never starts beside other work once their reservations together
@@ -1381,7 +1139,7 @@ mod tests {
                 _ => GIB,
             }))
         };
-        let mut q = Scheduler::with_cpu_capacity(24000, 30000);
+        let mut q = Scheduler::new();
         let watch = ask(&mut q, 1, "watch");
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(watch));
         assert!(q.started(watch, 123, 7));
@@ -1453,7 +1211,7 @@ mod tests {
     #[test]
     fn review4_oversized_memory_head_can_start_early_when_reservations_fit() {
         let learned = |name: &str| memory(Some(if name == "head" { 44 } else { 2 } * GIB));
-        let mut q = Scheduler::with_cpu_capacity(24000, 30000);
+        let mut q = Scheduler::new();
         let watch = ask(&mut q, 1, "watch");
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(watch));
         assert!(q.started(watch, 123, 7));
@@ -1473,7 +1231,7 @@ mod tests {
 
     #[test]
     fn review4_cold_jobs_start_together_and_reserve_their_observed_peak() {
-        let mut q = Scheduler::with_cpu_budget(24000);
+        let mut q = Scheduler::new();
         let cold = |_: &str| Demand::default();
         let first = ask(&mut q, 1, "cold-a");
         let second = ask(&mut q, 2, "cold-b");
@@ -1488,7 +1246,7 @@ mod tests {
 
     #[test]
     fn a_cold_sibling_waits_through_two_minutes_of_peak_growth() {
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        let mut q = Scheduler::new();
         let learned = |_: &str| Demand::default();
         let first = ask(&mut q, 1, "build");
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(first));
@@ -1507,7 +1265,7 @@ mod tests {
 
     #[test]
     fn a_cold_sibling_starts_after_thirty_seconds_of_stable_peak() {
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        let mut q = Scheduler::new();
         let learned = |_: &str| Demand::default();
         let sample = |time| Sample {
             ram: 2 * RAM,
@@ -1555,7 +1313,7 @@ mod tests {
     /// sibling waits for 30 s of running readings.
     #[test]
     fn a_frozen_instance_does_not_release_its_cold_sibling() {
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        let mut q = Scheduler::new();
         let learned = |_: &str| Demand::default();
         let sample = |time| Sample {
             ram: 2 * RAM,
@@ -1595,7 +1353,7 @@ mod tests {
 
     #[test]
     fn backfill_skips_a_cold_sibling_and_starts_another_signature() {
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        let mut q = Scheduler::new();
         let learned = |signature: &str| match signature {
             "incumbent" | "head" => memory(Some(19 * GIB)),
             _ => Demand::default(),
@@ -1618,125 +1376,6 @@ mod tests {
     }
 
     #[test]
-    fn review4_cpu_learning_uses_the_full_interval_and_clamps_to_the_machine() {
-        let mut q = Scheduler::with_cpu_capacity(24000, 30000);
-        let build = ask(&mut q, 1, "build");
-        assert_eq!(step(&mut q, &calm(0.0), &unknown), Some(build));
-        q.observe_cpu(build, 0, false, 1.0);
-        q.observe_cpu(build, 48_000_000_000, false, 7.0);
-        assert_eq!(
-            q.running()[0].measured_cpu(),
-            Some(8000),
-            "48 CPU-seconds over six seconds"
-        );
-        q.observe_cpu(build, 88_000_000_000, false, 8.0);
-        assert_eq!(
-            q.running()[0].measured_cpu(),
-            Some(30000),
-            "the peak cannot exceed 30 cores"
-        );
-    }
-
-    #[test]
-    fn an_idle_watch_releases_cpu_budget_after_its_burst_ages_out() {
-        let mut q = Scheduler::with_cpu_capacity(24 * MILLICORES, 30 * MILLICORES);
-        let demand = |_: &str| Demand::default();
-        let watch = ask(&mut q, 1, "watch");
-        assert_eq!(step(&mut q, &calm(0.0), &demand), Some(watch));
-        for t in 0..10 {
-            q.observe_cpu(watch, 0, false, f64::from(t));
-        }
-        assert_eq!(q.cpu_committed(), 2 * MILLICORES);
-
-        let build = ask(&mut q, 2, "build");
-        for t in 10..20 {
-            q.observe_cpu(watch, 25_000_000_000, false, f64::from(t));
-            assert_eq!(step(&mut q, &calm(f64::from(t)), &demand), None);
-        }
-        let mut status = Snapshot::default();
-        q.snapshot(&demand, &mut status);
-        assert_eq!(
-            status.waiting[0].reason,
-            WaitReason::Cpu {
-                committed: 24 * MILLICORES,
-                budget: 24 * MILLICORES,
-            }
-        );
-
-        q.observe_cpu(watch, 25_000_000_000, false, 20.0);
-        assert_eq!(
-            step(&mut q, &calm(20.0), &demand),
-            Some(build),
-            "an idle watch releases the CPU budget while it is still running"
-        );
-        assert_eq!(q.cpu_committed(), 3 * MILLICORES);
-        assert_eq!(q.running()[0].measured_cpu(), Some(25 * MILLICORES));
-    }
-
-    #[test]
-    fn a_frozen_build_keeps_its_cpu_commitment_until_it_runs_again() {
-        let mut q = Scheduler::with_cpu_capacity(24 * MILLICORES, 30 * MILLICORES);
-        let demand = |_: &str| Demand::default();
-        let build = ask(&mut q, 1, "build");
-        assert_eq!(step(&mut q, &calm(0.0), &demand), Some(build));
-        for t in 0..=11u32 {
-            q.observe_cpu(build, u64::from(t) * 25_000_000_000, false, f64::from(t));
-        }
-        assert_eq!(q.cpu_committed(), 24 * MILLICORES);
-
-        let stopped_at = 11 * 25_000_000_000;
-        for t in 12..=30u32 {
-            q.observe_cpu(build, stopped_at, true, f64::from(t));
-            assert_eq!(q.cpu_committed(), 24 * MILLICORES, "frozen at {t} s");
-        }
-        // The thaw tick's interval spans the stop, so it cannot measure demand.
-        q.observe_cpu(build, stopped_at, false, 31.0);
-        assert_eq!(
-            q.cpu_committed(),
-            24 * MILLICORES,
-            "resumed, not yet measured"
-        );
-        q.observe_cpu(build, stopped_at + 25_000_000_000, false, 32.0);
-        assert_eq!(q.cpu_committed(), 24 * MILLICORES, "measured busy again");
-    }
-
-    #[test]
-    fn cpu_learning_keeps_an_eight_core_burst_after_eight_idle_seconds() {
-        let mut q = Scheduler::with_cpu_budget(12 * MILLICORES);
-        let mut out = Vec::new();
-        let learned = |_: &str| memory(None);
-        let first = ask(&mut q, 1, "burst");
-        q.step(&calm(0.0), &learned, &mut out);
-        for i in 0..=10 {
-            q.observe_cpu(
-                first,
-                (i as u64).saturating_sub(8) * 8_000_000_000,
-                false,
-                f64::from(i),
-            );
-        }
-        let mut sizes = crate::sizes::Sizes::default();
-        sizes.record_usage("burst", GIB, q.running()[0].measured_cpu(), None);
-        assert_eq!(sizes.demand("burst").millicores, Some(8000));
-        let second = ask(&mut q, 2, "burst");
-        let third = ask(&mut q, 3, "burst");
-        q.step(&calm(10.0), &|s| sizes.demand(s), &mut out);
-        assert_eq!(
-            out,
-            [second],
-            "another job can start while eight cores are committed"
-        );
-        assert_eq!(
-            q.waiting()[0].id,
-            third,
-            "the two bursts now commit sixteen cores"
-        );
-        q.release(first).unwrap();
-        q.step(&calm(11.0), &|s| sizes.demand(s), &mut out);
-        assert_eq!(out, [third]);
-    }
-
-    #[test]
     fn labeled_jobs_share_command_history_only_within_their_repository() {
         let argv = ["bun".into(), "run".into(), "check".into()];
         let first = crate::wire::signature(&argv, Some("repo-x: first"));
@@ -1744,10 +1383,10 @@ mod tests {
         let unscoped = crate::wire::signature(&argv, Some("scratch check"));
         let sanitized = crate::wire::signature(&argv, Some("café: first"));
         let mut sizes = crate::sizes::Sizes::default();
-        sizes.record_usage(&first, 2 * GIB, Some(6000), None);
-        sizes.record_usage(&repeated, GIB, Some(3000), None);
-        sizes.record_usage(&unscoped, 3 * GIB, Some(4000), None);
-        sizes.record_usage(&sanitized, 2 * GIB, Some(6000), None);
+        sizes.record(&first, 2 * GIB);
+        sizes.record(&repeated, GIB);
+        sizes.record(&unscoped, 3 * GIB);
+        sizes.record(&sanitized, 2 * GIB);
         assert_eq!(
             sizes.len(),
             5,
@@ -1756,15 +1395,15 @@ mod tests {
         let learned = |signature: &str| sizes.demand(signature);
 
         for (label, expected) in [
-            (Some("repo-x: new"), Some((5 * GIB / 2, 6000))),
-            (Some("repo-x: repeat"), Some((5 * GIB / 4, 3000))),
+            (Some("repo-x: new"), Some(5 * GIB / 2)),
+            (Some("repo-x: repeat"), Some(5 * GIB / 4)),
             (Some("repo-y: new"), None),
-            (Some("scratch check"), Some((15 * GIB / 4, 4000))),
+            (Some("scratch check"), Some(15 * GIB / 4)),
             (Some("other scratch check"), None),
             (Some("cafè: new"), None),
             (None, None),
         ] {
-            let mut q = Scheduler::with_cpu_budget(24_000);
+            let mut q = Scheduler::new();
             let signature = crate::wire::signature(&argv, label);
             let id = q.enqueue(
                 1,
@@ -1774,23 +1413,19 @@ mod tests {
                 0.0,
             );
             assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
-            if let Some((reserved, cpu)) = expected {
-                assert_eq!(
-                    (q.reserved(), q.cpu_committed()),
-                    (reserved, cpu),
-                    "{label:?}"
-                );
+            if let Some(reserved) = expected {
+                assert_eq!(q.reserved(), reserved, "{label:?}");
             } else {
                 assert!(q.running()[0].cold, "{label:?}");
             }
         }
 
         let bare = crate::wire::signature(&argv, None);
-        sizes.record_usage(&bare, 6 * GIB, Some(5000), None);
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        sizes.record(&bare, 6 * GIB);
+        let mut q = Scheduler::new();
         let id = q.enqueue(1, bare.clone(), bare, RequestClass::Default, 0.0);
         assert_eq!(step(&mut q, &calm(0.0), &|key| sizes.demand(key)), Some(id));
-        assert_eq!((q.reserved(), q.cpu_committed()), (15 * GIB / 2, 5000));
+        assert_eq!(q.reserved(), 15 * GIB / 2);
     }
 
     #[test]
@@ -1803,7 +1438,7 @@ mod tests {
         let learned = |signature: &str| sizes.demand(signature);
         let cold_default = 60 * GIB / 8;
 
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        let mut q = Scheduler::new();
         let id = q.enqueue(
             1,
             "repo: small check".into(),
@@ -1815,7 +1450,7 @@ mod tests {
         assert_eq!(q.reserved(), cold_default);
         assert!(q.running()[0].cold, "the brake ranks it as a cold guess");
 
-        let mut q = Scheduler::with_cpu_budget(24_000);
+        let mut q = Scheduler::new();
         let id = q.enqueue(
             1,
             "repo: full suite".into(),
@@ -1828,55 +1463,6 @@ mod tests {
         assert!(!q.running()[0].cold);
     }
 
-    #[test]
-    fn cpu_heavy_jobs_wait_and_start_in_arrival_order_as_cores_free_up() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
-        let mut sizes = crate::sizes::Sizes::default();
-        sizes.record_usage("test", GIB, Some(12 * MILLICORES), None);
-        let learned = |signature: &str| sizes.demand(signature);
-        let a1 = ask(&mut q, 1, "test");
-        let a2 = ask(&mut q, 1, "test");
-        let b1 = ask(&mut q, 2, "test");
-        let b2 = ask(&mut q, 2, "test");
-        let mut out = Vec::new();
-        q.step(&calm(0.0), &learned, &mut out);
-        assert_eq!(out, [a1, a2]);
-
-        let mut view = Snapshot::default();
-        q.snapshot(&learned, &mut view);
-        assert_eq!((view.waiting[0].id, view.waiting[1].id), (b1, b2));
-        assert_eq!(
-            view.waiting[0].reason,
-            WaitReason::Cpu {
-                committed: 24 * MILLICORES,
-                budget: 24 * MILLICORES,
-            }
-        );
-        assert_eq!(view.waiting[1].reason, WaitReason::Behind);
-
-        assert!(matches!(q.release(a1), Some(Released::Running(_))));
-        q.step(&calm(1.0), &learned, &mut out);
-        assert_eq!(out, [b1]);
-        assert!(matches!(q.release(a2), Some(Released::Running(_))));
-        q.step(&calm(2.0), &learned, &mut out);
-        assert_eq!(out, [b2]);
-        assert!(q.waiting().is_empty());
-    }
-
-    #[test]
-    fn cpu_learning_uses_active_elapsed_time_and_ignores_counter_rebounds() {
-        let mut cpu = Cpu::default();
-        cpu.observe(0.0, 1_000_000_000, false, 30000);
-        cpu.observe(1.0, 5_000_000_000, false, 30000);
-        cpu.observe(2.0, 3_000_000_000, false, 30000); // worker exited before being reaped
-        cpu.observe(3.0, 7_000_000_000, false, 30000);
-        cpu.observe(4.0, 7_000_000_000, true, 30000);
-        cpu.observe(24.0, 7_000_000_000, true, 30000);
-        cpu.observe(25.0, 7_000_000_000, false, 30000);
-        cpu.observe(26.0, 9_000_000_000, false, 30000);
-        assert_eq!(cpu.peak, Some(4000));
-    }
-
     /// At 48 GiB background plus 1 GiB reserved, another 11 GiB reaches the cap and waits.
     #[test]
     fn a_command_waits_when_background_plus_reservations_reaches_the_cap() {
@@ -1887,7 +1473,7 @@ mod tests {
                 _ => None,
             })
         };
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let first = ask(&mut q, 1, "first");
         assert!(step(&mut q, &calm(0.0), &learned).is_some());
         q.observe(first, GIB, 0.0);
@@ -1909,7 +1495,7 @@ mod tests {
 
     #[test]
     fn nothing_is_admitted_while_freeze_pressure_is_active_or_a_job_is_frozen() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let small = |_: &str| memory(Some(GIB / 5));
         let a = ask(&mut q, 1, "small");
         let pressure = Sample {
@@ -1935,7 +1521,7 @@ mod tests {
     #[test]
     fn the_memory_in_use_is_averaged_over_five_seconds() {
         let big = |s: &str| memory((s == "big").then_some(16 * GIB));
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         ask(&mut q, 1, "first");
         assert!(step(&mut q, &calm(0.0), &big).is_some());
         run(&mut q, 1, 10, 50, &big); // 50 GiB in use
@@ -1950,7 +1536,7 @@ mod tests {
 
     #[test]
     fn two_strangers_that_fit_start_in_the_same_step() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let (a, b) = (ask(&mut q, 1, "a"), ask(&mut q, 2, "b"));
         let mut out = Vec::new();
         q.step(&calm(0.0), &unknown, &mut out);
@@ -1965,7 +1551,7 @@ mod tests {
 
     #[test]
     fn the_entire_memory_commitment_remains_when_footprint_falls_or_is_missing() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let need = |_: &str| memory(Some(12 * GIB));
         let ids: Vec<_> = (1..=3).map(|s| ask(&mut q, s, "build")).collect();
         let mut out = Vec::new();
@@ -1994,7 +1580,7 @@ mod tests {
 
     #[test]
     fn reservation_grows_with_the_peak_even_after_current_use_falls() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let id = ask(&mut q, 1, "build");
         step(&mut q, &calm(0.0), &unknown);
         assert_eq!(q.reserved(), GIB);
@@ -2010,7 +1596,7 @@ mod tests {
         // Reconstruct the 15:40 gate at its recorded 57.6 GiB cap. The calm samples
         // lack per-job footprints, so model three 15 GiB reservations, a steady
         // memory level, and a lint estimate that fits only with all lanes discounted.
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |name: &str| match name {
             "lint" => memory(Some(52 * GIB / 5)),
             _ => memory(Some(12 * GIB)),
@@ -2053,7 +1639,7 @@ mod tests {
     /// beside it, even once its peak has plateaued and its charge alone would leave room.
     #[test]
     fn a_resumed_job_over_the_cap_holds_new_work_after_its_peak_plateaus() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |name: &str| match name {
             "alpha" => memory(Some(80 * GIB)),
             _ => memory(Some(GIB)),
@@ -2082,7 +1668,7 @@ mod tests {
 
     #[test]
     fn renewed_growth_restores_the_full_reservation_until_a_new_plateau() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |name: &str| match name {
             "build" => memory(Some(24 * GIB)),
             _ => memory(Some(16 * GIB)),
@@ -2127,7 +1713,7 @@ mod tests {
 
     #[test]
     fn a_cold_sibling_can_start_when_renewed_growth_revokes_the_discount() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |_: &str| Demand::default();
         let sample = |time| Sample {
             ram: 2 * RAM,
@@ -2153,19 +1739,18 @@ mod tests {
 
     #[test]
     fn easy_backfills_only_jobs_finishing_by_the_heads_earliest_start() {
-        let mut q = Scheduler::with_cpu_budget(4 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |s: &str| {
-            let (gib, cores, seconds) = match s {
-                "watch" => (8, 2, None),
-                "blocker" => (16, 1, Some(10)),
-                "head" => (23, 4, Some(2)),
-                "short" => (1, 3, Some(2)),
-                "long" => (1, 1, Some(20)),
-                _ => (1, 1, None),
+            let (gib, seconds) = match s {
+                "watch" => (8, None),
+                "blocker" => (16, Some(10)),
+                "head" => (23, Some(2)),
+                "short" => (1, Some(2)),
+                "long" => (1, Some(20)),
+                _ => (1, None),
             };
             Demand {
                 bytes: Some(gib * GIB),
-                millicores: Some(cores * MILLICORES),
                 runtime_ms: seconds.map(|s| s * 1000),
                 borrowed: false,
             }
@@ -2194,13 +1779,8 @@ mod tests {
 
     #[test]
     fn review3_backfill_can_use_spare_capacity_without_an_incumbent_estimate() {
-        let mut q = Scheduler::with_cpu_budget(4000);
+        let mut q = Scheduler::new();
         let learned = |s: &str| Demand {
-            millicores: Some(match s {
-                "watch" => 3000,
-                "head" => 4000,
-                _ => 1000,
-            }),
             bytes: Some(
                 match s {
                     "watch" => 24,
@@ -2224,7 +1804,7 @@ mod tests {
 
     #[test]
     fn a_backfill_cannot_delay_a_head_that_will_fit_when_an_incumbent_plateaus() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |name: &str| {
             memory(Some(
                 GIB * match name {
@@ -2279,7 +1859,7 @@ mod tests {
                 } * GIB,
             ))
         };
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let watch = ask(&mut q, 1, "watch");
         let blocker = ask(&mut q, 2, "blocker");
         let mut out = Vec::new();
@@ -2325,7 +1905,7 @@ mod tests {
 
     #[test]
     fn a_backfill_cannot_block_a_head_that_could_run_after_a_partial_release() {
-        let mut q = Scheduler::with_cpu_budget(4000);
+        let mut q = Scheduler::new();
         let learned = |name: &str| {
             memory(Some(
                 match name {
@@ -2347,22 +1927,8 @@ mod tests {
     }
 
     #[test]
-    fn missed_cpu_readings_use_the_elapsed_time_and_keep_the_default_commitment() {
-        let mut q = Scheduler::with_cpu_budget(12 * MILLICORES);
-        let demand = |_: &str| Demand::default();
-        let id = ask(&mut q, 1, "burst");
-        step(&mut q, &calm(0.0), &demand);
-        q.observe_cpu(id, 0, false, 0.0);
-        q.observe_cpu(id, 0, false, 1.0);
-        q.observe_cpu(id, 5_600_000_000, false, 8.0);
-        q.observe_cpu(id, 5_600_000_000, false, 9.0);
-        assert_eq!(q.running()[0].measured_cpu(), Some(800));
-        assert_eq!(q.cpu_committed(), 2000);
-    }
-
-    #[test]
     fn arrivals_use_the_last_sample_without_learning_or_probing() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let first = ask(&mut q, 1, "first");
         let mut out = vec![999];
         q.admit_now(0.0, 0.0, &unknown, &mut out);
@@ -2386,7 +1952,7 @@ mod tests {
     #[test]
     fn arrivals_obey_the_last_samples_freeze_pressure_and_frozen_conditions() {
         for (tight, frozen) in [(true, false), (false, true)] {
-            let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+            let mut q = Scheduler::new();
             let mut out = Vec::new();
             q.step(
                 &Sample {
@@ -2414,7 +1980,7 @@ mod tests {
 
     #[test]
     fn the_head_explains_its_wait_and_keeps_its_share() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let first = ask(&mut q, 1, "large");
         let head = ask(&mut q, 2, "head");
         let behind = ask(&mut q, 3, "small");
@@ -2462,7 +2028,7 @@ mod tests {
 
     #[test]
     fn cap_probe_raises_the_cap_below_freeze_occupancy() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let need = |_: &str| memory(Some(30 * GIB));
         let mut out = Vec::new();
         q.step(&warned(0.0, 50), &need, &mut out);
@@ -2488,7 +2054,7 @@ mod tests {
 
     #[test]
     fn cap_probe_raises_the_cap_when_occupancy_stays_high_but_memory_is_calm() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let need = |_: &str| memory(Some(30 * GIB));
         let quiet = |time| Sample {
             occupancy: 0.75,
@@ -2507,7 +2073,7 @@ mod tests {
     #[test]
     fn cap_probe_gives_back_its_increase_under_freeze_pressure() {
         for occupancy in [0.75, Policy::default().freeze_occupancy] {
-            let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+            let mut q = Scheduler::new();
             // Even after pressure clears, 10 + 42.5 + 42.5 exceeds the exclusive ceiling.
             let need = |_: &str| memory(Some(34 * GIB));
             let reading = |time, level| Sample {
@@ -2558,7 +2124,7 @@ mod tests {
             occupancy,
             ..at(time, 95)
         };
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let small = ask(&mut q, 1, "small");
         assert_eq!(step(&mut q, &quiet(0.0, 0.0), &learned), Some(small));
         let big = ask(&mut q, 2, "big");
@@ -2598,7 +2164,7 @@ mod tests {
             occupancy: 0.75,
             ..at(time, level)
         };
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let running = ask(&mut q, 1, "build");
         assert_eq!(step(&mut q, &reading(0.0, 87), &learned), Some(running));
         assert_eq!(q.running()[0].reservation(q.sample_time()), reservation);
@@ -2634,7 +2200,7 @@ mod tests {
     #[test]
     fn the_next_command_starts_when_nothing_runs_even_if_it_does_not_fit() {
         let big = |_: &str| memory(Some(30 * GIB));
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let (a, b) = (ask(&mut q, 1, "a"), ask(&mut q, 1, "b"));
         // The tight reading sees 65 GiB in use, above the 60 GiB cap ceiling.
         assert_eq!(
@@ -2651,7 +2217,7 @@ mod tests {
     #[test]
     fn tight_memory_holds_a_large_head_while_another_job_runs() {
         let learned = |_: &str| memory(Some(2 * GIB));
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let running = ask(&mut q, 1, "running");
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(running));
         step(&mut q, &at(20.0, 25), &learned);
@@ -2662,7 +2228,7 @@ mod tests {
     }
 
     #[test]
-    fn tight_memory_lets_small_jobs_backfill_within_the_cap_and_cpu_budget() {
+    fn tight_memory_lets_small_jobs_backfill_within_the_cap() {
         let learned = |name: &str| match name {
             "head" => memory(Some(80 * GIB)),
             // Exactly at the freeze minimum: not small.
@@ -2670,7 +2236,7 @@ mod tests {
             // Below the freeze minimum, although its reservation (with margin) is not.
             _ => memory(Some(900 * GIB / 1024)),
         };
-        let mut q = Scheduler::with_cpu_budget(2 * MILLICORES);
+        let mut q = Scheduler::new();
         let running = ask(&mut q, 1, "running");
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(running));
         let wall = calm(20.0).wall;
@@ -2679,22 +2245,20 @@ mod tests {
         let small = ask_at(&mut q, 4, "small", wall);
         let another = ask_at(&mut q, 5, "another", wall);
         assert_eq!(step(&mut q, &at(20.0, 25), &learned), None, "above the cap");
-        assert_eq!(step(&mut q, &warned(25.0, 44), &learned), Some(small));
+        let mut out = Vec::new();
+        q.step(&warned(25.0, 44), &learned, &mut out);
+        assert_eq!(out, [small, another]);
         assert_eq!(
             q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
-            [head, minimum, another]
+            [head, minimum]
         );
         assert_eq!(q.running()[1].backfill_for, Some(head));
-        assert_eq!(
-            step(&mut q, &warned(30.0, 45), &learned),
-            None,
-            "at the CPU budget with memory to spare"
-        );
+        assert_eq!(q.running()[2].backfill_for, Some(head));
     }
 
     #[test]
     fn old_waiters_are_reported_once_per_idle_stall() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let first = ask(&mut q, 1, "first");
         let second = ask(&mut q, 2, "second");
         let recent = ask_at(&mut q, 3, "recent", 10.0);
@@ -2731,7 +2295,7 @@ mod tests {
     /// calm seconds at 20 GiB and then 75 GiB, and later only the 75 GiB.
     #[test]
     fn the_cap_is_learned_from_a_tight_episode() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         run(&mut q, 0, 9, 80, &unknown);
         assert_eq!(q.cap(), Some(60 * GIB));
         step(&mut q, &at(10.0, 25), &unknown);
@@ -2751,7 +2315,7 @@ mod tests {
     #[test]
     fn the_cap_is_probed_upwards_while_a_request_is_blocked_by_it() {
         let need = |s: &str| memory((s == "b").then_some(8 * GIB));
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         ask(&mut q, 1, "a");
         assert!(step(&mut q, &warned(0.0, 55), &need).is_some());
         run(&mut q, 1, 10, 57, &need); // 43 GiB in use, the 5 s average settled
@@ -2778,7 +2342,7 @@ mod tests {
         let policy = Policy::default();
         let ceiling = at(0.0, policy.tight_level).used();
         let learned = |name: &str| memory(Some(if name == "head" { 40 } else { 8 } * GIB));
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         ask(&mut q, 1, "watch");
         step(&mut q, &calm(0.0), &learned);
         assert!(
@@ -2814,7 +2378,7 @@ mod tests {
     fn probing_stops_at_the_tight_line_and_waits_for_a_blocked_request() {
         let huge = |_: &str| memory(Some(95 * GIB));
         let ceiling = at(0.0, Policy::default().tight_level).used();
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         ask(&mut q, 1, "a");
         assert!(step(&mut q, &calm(0.0), &huge).is_some());
         assert_eq!(q.running()[0].exclusive, Some(ExclusiveAdmission::Alone));
@@ -2838,7 +2402,7 @@ mod tests {
     #[test]
     fn a_tight_reading_restarts_the_minute_before_the_next_probe() {
         let need = |_: &str| memory(Some(40 * GIB));
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         ask(&mut q, 1, "a");
         assert!(step(&mut q, &calm(0.0), &need).is_some());
         ask(&mut q, 2, "b");
@@ -2859,7 +2423,7 @@ mod tests {
 
     #[test]
     fn what_was_learned_about_a_command_replaces_the_default_need() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         ask(&mut q, 1, "first");
         assert!(step(&mut q, &calm(0.0), &unknown).is_some());
         run(&mut q, 1, 10, 55, &unknown); // 45 GiB in use, the 5 s average settled
@@ -2888,7 +2452,7 @@ mod tests {
 
     #[test]
     fn cold_reservations_have_a_four_gib_floor_even_on_small_machines() {
-        let mut q = Scheduler::with_cpu_budget(24000);
+        let mut q = Scheduler::new();
         let cold = |_: &str| Demand::default();
         let a = ask(&mut q, 1, "cold a");
         let b = ask(&mut q, 1, "cold b");
@@ -2906,7 +2470,7 @@ mod tests {
 
     #[test]
     fn reconnection_keeps_the_original_request_order_across_sessions() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let new = ask_at(&mut q, 2, "new", 30.0);
         let retry = ask_at(&mut q, 1, "old", 10.0);
         let mut view = Snapshot::default();
@@ -2922,7 +2486,7 @@ mod tests {
 
     #[test]
     fn waiting_ci_requests_are_admitted_before_older_default_requests() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let wall = calm(0.0).wall;
         let older = ask_at(&mut q, 1, "older", wall);
         let ci = ask_ci_at(&mut q, 2, "ci", wall + 1.0);
@@ -2935,7 +2499,7 @@ mod tests {
 
     #[test]
     fn requests_remain_fifo_within_each_class() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let later = ask_at(&mut q, 1, "later", 20.0);
         let ci_later = ask_ci_at(&mut q, 2, "ci later", 40.0);
         let earlier = ask_at(&mut q, 3, "earlier", 10.0);
@@ -2953,7 +2517,7 @@ mod tests {
 
     #[test]
     fn a_short_default_request_can_backfill_a_ci_head_without_delaying_it() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |name: &str| {
             let (gib, seconds) = match name {
                 "incumbent" => (16, 10),
@@ -2986,7 +2550,7 @@ mod tests {
 
     #[test]
     fn a_ci_head_that_does_not_fit_waits_for_memory() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let learned = |name: &str| {
             memory(Some(
                 GIB * match name {
@@ -3019,7 +2583,7 @@ mod tests {
     /// positions told to the clients follow it.
     #[test]
     fn requests_of_one_session_stay_in_arrival_order() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let ids: Vec<Id> = ["a", "b", "c", "d"]
             .iter()
             .map(|n| ask(&mut q, 7, n))
@@ -3047,7 +2611,7 @@ mod tests {
 
     #[test]
     fn a_running_command_is_measured_and_released() {
-        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let mut q = Scheduler::new();
         let a = ask(&mut q, 1, "a");
         assert!(!q.started(a, 4242, 7), "not admitted yet");
         assert_eq!(step(&mut q, &calm(0.0), &unknown), Some(a));
@@ -3066,20 +2630,8 @@ mod tests {
     }
 
     #[test]
-    fn review3_a_single_busy_interval_is_learned_as_the_peak() {
-        let demand = |_: &str| memory(None);
-        let mut q = Scheduler::with_cpu_budget(12000);
-        let id = ask(&mut q, 1, "burst");
-        step(&mut q, &calm(0.0), &demand);
-        q.observe_cpu(id, 0, false, 0.0);
-        for i in 1..=20 {
-            q.observe_cpu(id, 8_000_000_000, false, f64::from(i));
-        }
-        assert_eq!(q.running()[0].measured_cpu(), Some(8000));
-    }
-    #[test]
     fn review3_late_backfill_uses_the_arrival_clock_and_margin() {
-        let mut q = Scheduler::with_cpu_budget(4000);
+        let mut q = Scheduler::new();
         let learned = |s: &str| Demand {
             bytes: Some(
                 match s {
@@ -3089,11 +2641,6 @@ mod tests {
                     _ => 1,
                 } * GIB,
             ),
-            millicores: Some(if s == "watch" || s == "head" {
-                2000
-            } else {
-                1000
-            }),
             runtime_ms: match s {
                 "blocker" => Some(10000),
                 "late" => Some(500),
