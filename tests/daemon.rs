@@ -1905,6 +1905,110 @@ fn queue_waiting_clients_rejoin_a_daemon_restart_with_their_class_and_place() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A daemon restart while an admitted command runs: its client tells the new daemon, which
+/// measures it again, holds new work behind it, lets its nested calls through and learns from
+/// it when it ends.
+#[test]
+fn queue_a_restarted_daemon_takes_back_a_running_command() {
+    let dir = scratch("qresume");
+    let socket = queue_socket("resume");
+    let restarted = dir.join("restarted");
+    fs::create_dir(&restarted).unwrap();
+    let wait = marker_file(&dir, "wait.sh");
+    let release = marker_file(&dir, "release");
+    let nested = marker_file(&dir, "nested-ran");
+    let ran = marker_file(&dir, "beta-ran");
+    fs::write(
+        &wait,
+        "while [ ! -e \"$1\" ]; do sleep 0.05; done\n\
+         exec \"$2\" exec --socket \"$3\" --label nested -- touch \"$4\"\n",
+    )
+    .unwrap();
+    let command = [
+        "/bin/sh",
+        &wait,
+        &release,
+        env!("CARGO_BIN_EXE_membrake"),
+        socket.to_str().unwrap(),
+        &nested,
+    ];
+    // Alpha is known to need more memory than the machine has: the first daemon runs it alone,
+    // and a daemon that takes it back must too.
+    let argv: Vec<_> = command.iter().map(Into::into).collect();
+    let signature = membrake::wire::signature(&argv, Some("alpha"));
+    let peak: u64 = 1 << 40;
+    for state in [dir.join("state"), restarted.join("state")] {
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("sizes.tsv"), format!("{signature}\t{peak}\t1\n")).unwrap();
+    }
+    let running = |state: &Path| {
+        membrake::broker::read_queue(state)
+            .ok()
+            .flatten()
+            .and_then(|q| q.running.into_iter().find(|r| r.label == "alpha"))
+    };
+
+    let mut script = Script::new(&dir);
+    script.calm(3);
+    let daemon = queue_daemon(&script, &dir, &socket, NOTHING);
+    let mut alpha = Client::spawn(&dir, "alpha", &socket, &["--label", "alpha"], &command);
+    let mut group = 0;
+    wait_until("the first daemon to run alpha", 20, || {
+        script.calm(1);
+        group = running(&dir.join("state")).map_or(0, |r| r.pgid);
+        group > 1
+    });
+    assert!(daemon.terminate().success());
+
+    let mut script = Script::new(&restarted);
+    script.calm(3);
+    let daemon = queue_daemon(&script, &restarted, &socket, NOTHING);
+    wait_until("the new daemon to measure alpha in its group", 20, || {
+        script.calm(1);
+        running(&restarted.join("state")).is_some_and(|r| r.pgid == group && r.peak > 0)
+    });
+    let mut beta = Client::spawn(
+        &dir,
+        "beta",
+        &socket,
+        &["--label", "beta"],
+        &["touch", &ran],
+    );
+    beta.wait_said("(position 1");
+    // Well past the plateau window (20 samples over 30 s): alpha's charge falls to its small
+    // footprint, which alone would leave beta room. The earlier daemon ran alpha alone, so the
+    // new one still holds beta. Every reading is taken before beta is checked.
+    script.calm(60);
+    let fed = fs::read_to_string(restarted.join("script.tsv"))
+        .unwrap()
+        .lines()
+        .count()
+        - 1;
+    daemon.wait_samples(&restarted.join("log"), fed);
+    assert!(
+        !Path::new(&ran).exists(),
+        "beta ran beside alpha: {}\n{}",
+        beta.said(),
+        events(&restarted.join("log"))
+    );
+
+    fs::write(&release, "").unwrap();
+    assert_eq!(alpha.code(), Some(0), "{}", alpha.said());
+    assert!(Path::new(&nested).exists());
+    assert_eq!(beta.code_while_calm(&mut script), Some(0));
+    // Notes reach the event log with the next sample.
+    wait_until("the new daemon to log alpha's end", 20, || {
+        script.calm(1);
+        events(&restarted.join("log"))
+            .lines()
+            .any(|line| line.contains("alpha finished after") && line.contains("(exit 0)"))
+    });
+    let log = events(&restarted.join("log"));
+    assert!(!log.contains("nested asks for a turn"), "{log}");
+    assert!(daemon.terminate().success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn queue_a_waiting_client_gives_up_if_the_daemon_does_not_return() {
     let dir = scratch("qrestart-timeout");

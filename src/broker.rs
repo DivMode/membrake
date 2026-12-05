@@ -516,6 +516,8 @@ impl Broker {
         ));
         let pidfile = lock_pidfile(&opts.socket)?;
         let heartbeat = HeartbeatWriter::open(&opts.socket)?;
+        // Before the socket exists: no command started since can have been let go earlier.
+        let serving_since_us = (signals::wall() * 1e6) as u64;
         let listener = bind(&opts.socket)?;
         raise_descriptor_limit();
         let core = Arc::new(Mutex::new(Core {
@@ -543,6 +545,7 @@ impl Broker {
                     &thread_stop,
                     &thread_sampling,
                     thread_files,
+                    serving_since_us,
                 )
             })
             .map_err(|e| format!("cannot start the queue thread: {e}"))?;
@@ -1269,6 +1272,9 @@ struct Ctx<'a> {
     keep_alive: Duration,
     /// Pause admission once the most recent sample is this old.
     stalled_after: Duration,
+    /// When this daemon began serving (microseconds since the epoch): a command whose leader
+    /// started earlier cannot have been let go by it.
+    serving_since_us: u64,
 }
 
 impl Ctx<'_> {
@@ -1326,6 +1332,8 @@ impl Ctx<'_> {
             (Message::Request { .. }, Some(_)) => conn.refuse("a connection asks once"),
             (Message::Started(pgid), Some(id)) => self.started(conn, id, pgid),
             (Message::Started(_), None) => conn.refuse("started before a request"),
+            (Message::Running(pgid), Some(id)) => self.resume(conn, id, pgid),
+            (Message::Running(_), None) => conn.refuse("running before a request"),
             (Message::Done(code, completion), Some(id)) if conn.go_at.is_some() => {
                 conn.id = None;
                 self.release(id, Some(code), completion);
@@ -1370,6 +1378,64 @@ impl Ctx<'_> {
         };
         conn.started = true;
         lock(self.core).sched.started(id, pgid, leader.start_us);
+    }
+
+    /// The client says that the command an earlier daemon let go still runs as group `pgid`
+    /// (the daemon restarted, or dropped the connection). The group is checked as `started`
+    /// checks it, except that its leader must still run and must have started before this
+    /// daemon began serving: a command this daemon could have let go has to wait for its turn
+    /// and say `STARTED`, so nothing starts through this. The request then runs again from
+    /// when its leader started, and is measured, protected and released like any other.
+    fn resume(&self, conn: &mut Conn, id: Id, pgid: i32) {
+        if conn.started {
+            return conn.refuse("a connection starts once");
+        }
+        let leader = match jobs::probe(pgid) {
+            Probe::Found(l)
+                if pgid > 1
+                    && !l.zombie
+                    && l.pgid == pgid
+                    && l.ppid == conn.peer.pid
+                    && l.uid == conn.peer.uid
+                    && l.start_us < self.serving_since_us
+                    && conn.peer.is_alive() =>
+            {
+                l
+            }
+            _ => {
+                // Its request goes now, so that no admission pass can let it go meanwhile.
+                self.release(id, None, None);
+                return conn.refuse("that is not the group of a command an earlier daemon let go");
+            }
+        };
+        conn.started = true;
+        {
+            let mut guard = lock(self.core);
+            let core = &mut *guard;
+            let learned = |signature: &str| core.sizes.demand(signature);
+            // Engine time, as `deliver` counts it.
+            let now = core.sched.sample_time() + core.scheduled_at.elapsed().as_secs_f64();
+            if !core
+                .sched
+                .resume(id, pgid, leader.start_us, signals::wall(), now, &learned)
+            {
+                return conn.refuse("that request is no longer known");
+            }
+            let label = core
+                .sched
+                .running()
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| r.label.clone())
+                .unwrap_or_default();
+            core.note(
+                "queue",
+                format!("{label} is still running as group {pgid}; taken back as admitted"),
+            );
+        }
+        if conn.go_at.is_none() {
+            conn.go();
+        }
     }
 
     /// The request ends; hands the sizes to the thread that writes them if they changed.
@@ -1449,6 +1515,7 @@ fn serve(
     stop: &AtomicBool,
     sampling: &AtomicBool,
     files: Option<Spool<FileWork>>,
+    serving_since_us: u64,
 ) {
     crate::act::block_shutdown_signals();
     let dry_run = lock(core).dry_run;
@@ -1461,6 +1528,7 @@ fn serve(
         dry_run,
         keep_alive: wire::timing().keep_alive,
         stalled_after: wire::timing().silence.min(Duration::from_secs(15)),
+        serving_since_us,
     };
     let mut conns: Vec<Conn> = Vec::new();
     let mut view = Snapshot::default();
@@ -2537,6 +2605,42 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// RUNNING takes back only a command already running before this daemon began serving,
+    /// even before any sample; one started since must wait for a turn like any other.
+    #[test]
+    fn running_takes_back_only_a_command_older_than_the_daemon() {
+        let earlier = Sleeping::spawn();
+        let (broker, socket, dir) = broker("resume", false);
+        let later = Sleeping::spawn();
+
+        let mut refused = Client::connect(&socket);
+        refused.send(&format!(
+            "REQUEST\tv1\tlater\tsig\t0\nRUNNING\t{}\n",
+            later.pgid()
+        ));
+        assert_eq!(
+            refused.next(),
+            "ERROR\tthat is not the group of a command an earlier daemon let go"
+        );
+        assert!(refused.hung_up());
+
+        let mut client = Client::connect(&socket);
+        client.send(&format!(
+            "REQUEST\tv1\tearlier\tsig\t0\nRUNNING\t{}\n",
+            earlier.pgid()
+        ));
+        assert_eq!(client.next(), "GO");
+        let running: Vec<_> = lock(&broker.core)
+            .sched
+            .running()
+            .iter()
+            .map(|r| (r.label.clone(), r.pgid))
+            .collect();
+        assert_eq!(running, [("earlier".to_string(), Some(earlier.pgid()))]);
+        drop(broker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A command that is accepted and measured teaches the queue its size; a client that
     /// named a group that was not its own does not.
     #[test]
@@ -2638,6 +2742,7 @@ mod tests {
             dry_run: false,
             keep_alive: wire::KEEP_ALIVE,
             stalled_after: wire::SILENCE,
+            serving_since_us: 0,
         };
         let conn = |start_us: u64| Conn {
             stream: stream.try_clone().unwrap(),
