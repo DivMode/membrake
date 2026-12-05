@@ -4,6 +4,7 @@
 //! ```text
 //! client -> daemon   REQUEST  v1  <label>  <signature>  [first-attempt unix micros  [class]]
 //!                    STARTED  <pgid>
+//!                    RUNNING  <pgid>   (after a REQUEST, on a new connection)
 //!                    DONE     <exit code>  [elapsed ms, cpu ns, peak bytes, [complete]]
 //! daemon -> client   QUEUED   <position>  <need in bytes>  <reason>  (whenever any changes, and
 //!                                                             at least every `KEEP_ALIVE`)
@@ -20,6 +21,10 @@
 //! Nothing a client sends is trusted: the daemon sanitizes every string and bounds every line.
 //! `STARTED` is sent once, after `GO`. Only a verified child group is sampled. A child that
 //! has already been reaped can still be represented by the usage in `DONE`.
+//!
+//! A client whose connection drops while its command runs connects again and sends its
+//! `REQUEST` and `RUNNING` in one write: the command an earlier daemon let go still runs as
+//! that group. The daemon takes it back as running, answers `GO`, and expects `DONE` as usual.
 
 use crate::queue::{RequestClass, WaitReason};
 
@@ -188,6 +193,8 @@ pub enum Message {
     },
     /// The command is running as this process group.
     Started(i32),
+    /// The command an earlier daemon let go is still running as this process group.
+    Running(i32),
     /// The command has ended with this exit code.
     Done(i32, Option<Completion>),
 }
@@ -216,6 +223,7 @@ impl Message {
                 line
             }
             Message::Started(pgid) => format!("STARTED\t{pgid}\n"),
+            Message::Running(pgid) => format!("RUNNING\t{pgid}\n"),
             Message::Done(code, None) => format!("DONE\t{code}\n"),
             Message::Done(code, Some(stats)) => format!(
                 "DONE\t{code}\t{}\t{}\t{}{}\n",
@@ -258,6 +266,7 @@ impl Message {
                 })
             }
             Some("STARTED") => Ok(Message::Started(number(fields.next())?)),
+            Some("RUNNING") => Ok(Message::Running(number(fields.next())?)),
             Some("DONE") => {
                 let code = number(fields.next())?;
                 let stats = if let Some(elapsed) = fields.next() {
@@ -470,6 +479,7 @@ mod tests {
                 class: RequestClass::Default,
             },
             Message::Started(4242),
+            Message::Running(4242),
             Message::Done(-1, None),
             Message::Done(
                 0,

@@ -39,6 +39,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Set in admitted commands so nested calls remain part of the same reservation.
@@ -904,21 +905,115 @@ fn reap(group: i32, stop: bool, timeout: Option<&RunTimeout>) -> Option<libc::si
     None
 }
 
+// ---------------------------------------------------------------------------------------
+// The line to the daemon while the command runs
+
+/// The connection the command's end is reported on.
+struct Link {
+    stream: Option<UnixStream>,
+    /// The command has ended: nothing is reported after `DONE`, and no connection is made.
+    ended: bool,
+}
+
+fn lock(link: &Mutex<Link>) -> MutexGuard<'_, Link> {
+    link.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Writes `message` on the current connection, if there is one. `DONE` ends the link.
+fn tell(link: &Mutex<Link>, message: Message) {
+    let mut link = lock(link);
+    link.ended |= matches!(message, Message::Done(..));
+    if let Some(stream) = link.stream.as_mut()
+        && stream.write_all(message.line().as_bytes()).is_err()
+    {
+        link.stream = None;
+    }
+}
+
+/// Runs on a thread of its own while the command runs. A daemon that goes away (it restarted)
+/// forgets the command, and the queue would start other work beside it as though it were not
+/// there. So when the connection drops, this connects again, backing off from 250 ms to 4 s, and
+/// sends `resume`: the request and the command's group. It stops when the command has ended, or
+/// when a daemon answers with an error, which it says once.
+fn keep_link(link: &Mutex<Link>, socket: &Path, resume: &str) {
+    loop {
+        let reader = lock(link).stream.as_ref().map(UnixStream::try_clone);
+        match reader {
+            Some(Ok(reader)) => {
+                if let Some(why) = refusal(reader) {
+                    if !lock(link).ended {
+                        say(&format!(
+                            "the daemon no longer counts the running command: {why}"
+                        ));
+                    }
+                    return;
+                }
+            }
+            Some(Err(_)) => return,
+            // The last write failed: the daemon went away before it was told anything.
+            None => {}
+        }
+        let mut backoff = Duration::from_millis(250);
+        loop {
+            std::thread::sleep(backoff);
+            let mut link = lock(link);
+            if link.ended {
+                return;
+            }
+            link.stream = UnixStream::connect(socket)
+                .and_then(|mut stream| stream.write_all(resume.as_bytes()).map(|()| stream))
+                .ok();
+            if link.stream.is_some() {
+                break;
+            }
+            backoff = (backoff * 2).min(Duration::from_secs(4));
+        }
+    }
+}
+
+/// Reads the daemon's replies until it hangs up: None then, or the error it sent.
+fn refusal(mut reader: UnixStream) -> Option<String> {
+    let _ = reader.set_read_timeout(None);
+    let mut input = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => input.extend_from_slice(&chunk[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return None,
+        }
+        while let Some(line) = wire::take_line(&mut input) {
+            if let Some(Reply::Error(why)) = Reply::parse(&line) {
+                return Some(why);
+            }
+        }
+        if input.len() > wire::MAX_LINE {
+            input.clear();
+        }
+    }
+}
+
 /// Runs the command to its end and reports it to the daemon, if there is one on the line.
+/// `request` is what was asked for the turn, sent again if the connection has to be remade.
 fn run_command(
     command: &[OsString],
     stream: UnixStream,
+    socket: &Path,
+    request: &Message,
     reap_always: bool,
     run_timeout: Option<&RunTimeout>,
 ) -> i32 {
-    let mut daemon = Some(stream);
-    let tell = |daemon: &mut Option<UnixStream>, message: Message| {
-        if let Some(stream) = daemon.as_mut()
-            && stream.write_all(message.line().as_bytes()).is_err()
-        {
-            *daemon = None;
-        }
-    };
+    let link = Arc::new(Mutex::new(Link {
+        stream: Some(stream),
+        ended: false,
+    }));
     let client_pid = std::process::id() as i32;
     let admission = match jobs::probe(client_pid) {
         jobs::Probe::Found(client) => Some(Admission {
@@ -932,7 +1027,7 @@ fn run_command(
         Ok(spawned) => spawned,
         Err(NotRun { code, why }) => {
             say(&format!("{}: {why}", command[0].to_string_lossy()));
-            tell(&mut daemon, Message::Done(code, None));
+            tell(&link, Message::Done(code, None));
             return code;
         }
     };
@@ -944,7 +1039,17 @@ fn run_command(
         unsafe { libc::killpg(pid, early) };
         FORWARDED.store(true, Ordering::SeqCst);
     }
-    tell(&mut daemon, Message::Started(pid));
+    tell(&link, Message::Started(pid));
+    let resume = request.line() + &Message::Running(pid).line();
+    let (watched, socket) = (Arc::clone(&link), socket.to_path_buf());
+    // Without the thread a restart forgets the command, as it did before there was one. It
+    // starts with the passed-on signals blocked, so they reach only the main thread, which
+    // passes them on (see `reap`): never a thread that would signal a group left alone.
+    let mask = hold_signals();
+    let _ = std::thread::Builder::new()
+        .name("membrake-link".into())
+        .spawn(move || keep_link(&watched, &socket, &resume));
+    restore_signals(&mask);
     let outcome = match run_timeout {
         Some(timeout) => wait_for_run(pid, started, timeout.duration),
         None => wait_for_exit(pid, false),
@@ -971,7 +1076,7 @@ fn run_command(
     // If even SIGKILL could not stop the leader, a blocking release would hang past cleanup.
     if timed_out && !matches!(wait_for_exit(pid, true), Ok(Some(_))) {
         GROUP.store(0, Ordering::SeqCst);
-        tell(&mut daemon, Message::Done(TIMED_OUT, None));
+        tell(&link, Message::Done(TIMED_OUT, None));
         return TIMED_OUT;
     }
     let (code, mut stats) = release(pid, elapsed);
@@ -982,7 +1087,7 @@ fn run_command(
     if let Some(stats) = stats.as_mut() {
         stats.completed = exited && !FORWARDED.load(Ordering::SeqCst);
     }
-    tell(&mut daemon, Message::Done(code, stats));
+    tell(&link, Message::Done(code, stats));
     code
 }
 
@@ -1034,7 +1139,16 @@ pub fn run(args: Args) -> i32 {
     let mut reconnect = None;
     loop {
         let why = match wait_for_turn(&socket, &request, &mut liveness, &mut reconnect) {
-            Ok(stream) => return run_command(&command, stream, reap_always, run_timeout.as_ref()),
+            Ok(stream) => {
+                return run_command(
+                    &command,
+                    stream,
+                    &socket,
+                    &request,
+                    reap_always,
+                    run_timeout.as_ref(),
+                );
+            }
             Err(Stopped::Refused(why)) => {
                 say(&why);
                 return 1;

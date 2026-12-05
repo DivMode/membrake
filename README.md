@@ -660,7 +660,14 @@ new daemon queues the request with its original class and timestamp. If the
 client cannot rejoin, it exits with an error. A new client exits immediately
 if there is no daemon, and a stale heartbeat (older than 60 s) also produces
 an error.
-A daemon restart leaves already running commands running.
+A daemon restart leaves already running commands running. Each running client
+keeps its connection open; when it drops, the client connects again, backing
+off from 250 ms to at most 4 s, and tells the new daemon that its command still
+runs as its process group. The daemon takes it back as admitted only if that
+group's leader is the client's child, of the same user, and started before the
+daemon began serving, so nothing can start this way without a turn. The command
+counts again in the queue's accounting, keeps the brake's protection of
+admitted jobs, holds new work behind it, and is learned from when it ends.
 
 A nested `membrake exec` runs directly while the admitting client identified
 by `MEMBRAKE_ADMITTED` is still running. The call queues when that client exits
