@@ -89,7 +89,7 @@ job. The rest of this section is the brake.
 stateDiagram-v2
     direction LR
     Running --> Frozen: measured pressure persists
-    Frozen --> Running: five calm readings without sustained freeze pressure
+    Frozen --> Running: five calm readings without sustained freeze pressure, or 15 minutes (admitted only)
     Frozen --> Killed: sustained pressure (unqueued only), or the cliff
     Running --> Killed: the cliff, or sustained pressure (unqueued only)
 ```
@@ -97,7 +97,8 @@ stateDiagram-v2
 1. **Freeze.** With tight memory, two readings at 60% compressor occupancy or
    swap headroom below RAM can freeze an eligible runaway. At this tier the
    brake ranks only groups it can still freeze. If there is no eligible runaway
-   and the brake holds none, it logs once. At 85%
+   and the brake holds none and has resumed none for being overdue (step 2), it
+   logs once. At 85%
    occupancy, below 4 GB of swap headroom, or with sustained critical kernel pressure, the brake
    can freeze eligible groups in the highest-priority class during the settle
    period. At the kill tiers, frozen groups still count when choosing which
@@ -105,6 +106,12 @@ stateDiagram-v2
 2. **Resume.** Five calm readings resume the first group. An isolated pressure
    reading pauses the count. Sustained pressure that fully trips a freeze arm
    resets it. Subsequent groups resume oldest first, spaced by the settle period.
+   An admitted job frozen for 15 minutes while a freeze arm stays fully tripped
+   is resumed instead (its frozen memory can be what keeps the pressure up, and
+   an admitted job is killed only at the cliff). This waits while a kill arm has
+   fired, and an eligible runaway still running is frozen first. The freeze tier
+   then leaves the job running until freeze pressure drains or its reservation
+   ends; the kill tiers still act on it.
    The queue's low-memory admission gate still applies. While a command is
    frozen, its `membrake exec` client keeps waiting for it to exit, including
    when the client was started with `--reap`.
@@ -310,7 +317,7 @@ membrake replay samples.tsv    # run a recording back through the policy
 | `--min-job-gb GB` | `1` | Ignore jobs smaller than this |
 | `--settle-seconds S` | `10` | Spacing between freezes, resumes and kills |
 | `--cpu-headroom-percent PERCENT` | `20` | Share of logical cores subtracted from the soft CPU budget, which has a one-core minimum |
-| `--max-freeze-minutes M` | `15` | Allow an overdue kill of an unqueued job once a freeze arm fully trips |
+| `--max-freeze-minutes M` | `15` | Allow an overdue kill of an unqueued job, or the resume of an admitted one, once a freeze arm fully trips |
 | `--term-seconds S` | `5` | Grace between `SIGTERM` and `SIGKILL` (none at the cliff) |
 | `--on-event CMD` | — | Run on every freeze, resume and kill, with `MEMBRAKE_*` variables |
 | `--state-dir DIR` | `/var/db/membrake` | Records of frozen jobs and the queue's `queue.tsv`, `sizes.tsv` and `cap.tsv` |

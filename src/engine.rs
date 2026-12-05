@@ -3,8 +3,8 @@
 //!
 //! Measured pressure must persist before freezing or an ordinary kill. The two emergency
 //! thresholds bypass the settle period and are the only ones that can kill admitted jobs.
-//! Overdue kills apply only to unqueued groups. Recovery counts calm readings and
-//! restarts the count when a measured freeze arm fires.
+//! Overdue kills apply only to unqueued groups; an overdue admitted group is resumed.
+//! Recovery counts calm readings and restarts the count when a measured freeze arm fires.
 
 use crate::jobs::{Job, ProcessTable, admission_covers};
 use crate::queue::{Reservation, ReservationLimit};
@@ -19,7 +19,8 @@ pub struct Policy {
     /// arms may fire again.
     pub settle: f64,
     /// At sustained freeze pressure, a frozen unqueued job past this limit lets an overdue
-    /// kill bypass the settle period. Admitted jobs are eligible only for immediate kills.
+    /// kill bypass the settle period. Admitted jobs are eligible only for immediate kills; one
+    /// frozen past this limit under sustained freeze pressure is resumed instead.
     pub max_freeze: f64,
     /// Report gaps longer than this as a stall.
     pub stall_gap: f64,
@@ -241,6 +242,10 @@ pub struct Engine {
     calm_streak: u32,
     resume_after: f64,
     frozen: Vec<Frozen>,
+    /// Admitted jobs resumed after the overdue limit: the freeze tier leaves them running
+    /// until freeze pressure drains or their reservation ends. The kill tier still freezes
+    /// and kills them.
+    overdue_resumed: Vec<Job>,
     warned_no_victim: bool,
 }
 
@@ -364,6 +369,7 @@ impl Engine {
             calm_streak: 0,
             resume_after: f64::NEG_INFINITY,
             frozen: Vec::new(),
+            overdue_resumed: Vec::new(),
             warned_no_victim: false,
         }
     }
@@ -437,6 +443,9 @@ impl Engine {
                 (*strikes - 0.5).max(0.0)
             };
         }
+        if self.strikes.iter().all(|&n| n == 0.0) {
+            self.overdue_resumed.clear();
+        }
         let pressure = view.freeze_pressure(&self.policy) || s.pressure == Pressure::Critical;
         let quiet = now < self.quiet_until;
         let kill = self.fired(Tier::Kill, &view);
@@ -454,6 +463,8 @@ impl Engine {
         {
             let (mut pool, reservations) = candidates(&self.frozen);
             let admission = |job: &Job| reservation_for(reservations, job);
+            // The exemption is for admitted jobs; one whose reservation ended is unqueued.
+            self.overdue_resumed.retain(|j| admission(j).is_some());
             for f in &self.frozen {
                 if !pool.iter().any(|j| same(j, &f.job)) {
                     pool.push(f.job.clone());
@@ -532,12 +543,12 @@ impl Engine {
                 } else {
                     pool.iter()
                         .rev()
-                        .find(|j| self.freezable(j))
+                        .find(|j| self.freezable(j, urgent))
                         .map(|j| rank(reservations, j).0)
                 };
                 let eligible = pool.iter().rev().filter(|j| {
                     let class = rank(reservations, j).0;
-                    class > 0 && Some(class) == freeze_class && self.freezable(j)
+                    class > 0 && Some(class) == freeze_class && self.freezable(j, urgent)
                 });
                 let count = if urgent && reservations.groups.is_empty() {
                     usize::MAX
@@ -569,9 +580,29 @@ impl Engine {
                         &mut actions,
                     );
                 } else if !urgent
-                    && !pool
-                        .iter()
-                        .any(|j| self.holds(j) && rank(reservations, j).0 > 0)
+                    && now >= self.resume_after
+                    && let Some(next) = self.next_to_resume(|f| {
+                        now - f.since > self.policy.max_freeze && admission(&f.job).is_some()
+                    })
+                {
+                    // The pressure outlasted the overdue limit with this job frozen; its frozen
+                    // memory can keep it up. An admitted job is never killed below the cliff,
+                    // so it would otherwise stay frozen, and the queue closed, until something
+                    // outside membrake frees memory.
+                    actions.push(Action::Warn {
+                        text: format!(
+                            "{reason} persists, but group {} holds a queue reservation and \
+                             has been {}: resuming it",
+                            self.frozen[next].job.pgid,
+                            self.overdue_reason()
+                        ),
+                    });
+                    let job = self.resume(next, now, &mut actions);
+                    self.overdue_resumed.push(job);
+                } else if !urgent
+                    && !pool.iter().any(|j| {
+                        (self.holds(j) || self.resumed_overdue(j)) && rank(reservations, j).0 > 0
+                    })
                 {
                     self.no_victim("freeze", &reason, &mut actions);
                 }
@@ -579,24 +610,10 @@ impl Engine {
         } else if !pressure
             && self.calm_streak >= self.policy.resume_samples
             && now >= self.resume_after
-            && !self.frozen.is_empty()
+            && let Some(next) = self.next_to_resume(|_| true)
         {
-            let next = self
-                .frozen
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    a.since
-                        .total_cmp(&b.since)
-                        .then(a.job.start_us.cmp(&b.job.start_us))
-                })
-                .map_or(0, |(index, _)| index);
-            let job = self.frozen.remove(next).job;
-            self.calm_streak = 0;
-            self.resume_after = now + self.policy.settle;
+            self.resume(next, now, &mut actions);
             self.strikes = [0.0; ARMS.len()];
-            self.quiet_until = now + self.policy.settle;
-            actions.push(Action::Resume { job });
         } else if self.strikes.iter().all(|&n| n == 0.0) {
             self.warned_no_victim = false;
         }
@@ -639,8 +656,37 @@ impl Engine {
         self.frozen.iter().any(|f| same(&f.job, job))
     }
 
-    fn freezable(&self, job: &Job) -> bool {
-        !job.protected && !job.stopped && !self.holds(job)
+    fn resumed_overdue(&self, job: &Job) -> bool {
+        self.overdue_resumed.iter().any(|j| same(j, job))
+    }
+
+    /// Only the kill tier freezes a job resumed after the overdue limit.
+    fn freezable(&self, job: &Job, urgent: bool) -> bool {
+        !job.protected && !job.stopped && !self.holds(job) && (urgent || !self.resumed_overdue(job))
+    }
+
+    /// The frozen job to resume next among those `eligible` accepts: the one frozen first.
+    fn next_to_resume(&self, eligible: impl Fn(&Frozen) -> bool) -> Option<usize> {
+        self.frozen
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| eligible(f))
+            .min_by(|(_, a), (_, b)| {
+                a.since
+                    .total_cmp(&b.since)
+                    .then(a.job.start_us.cmp(&b.job.start_us))
+            })
+            .map(|(index, _)| index)
+    }
+
+    /// Leaves the strikes alone: an overdue resume happens while pressure persists.
+    fn resume(&mut self, index: usize, now: f64, actions: &mut Vec<Action>) -> Job {
+        let job = self.frozen.remove(index).job;
+        self.calm_streak = 0;
+        self.resume_after = now + self.policy.settle;
+        self.quiet_until = now + self.policy.settle;
+        actions.push(Action::Resume { job: job.clone() });
+        job
     }
 
     fn kill(
@@ -1731,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn an_admitted_job_stays_frozen_past_the_overdue_limit() {
+    fn an_admitted_job_is_resumed_not_killed_past_the_overdue_limit() {
         let admitted = job(10, 100, 8);
         let reservations = [Reservation {
             pgid: admitted.pgid,
@@ -1756,9 +1802,117 @@ mod tests {
                     .map(|action| (s.time, action))
                 })
                 .collect();
-            assert_eq!(freezes(&actions).first(), Some(&(1.0, admitted.pgid)));
             assert!(kills(&actions).is_empty(), "{actions:?}");
-            assert!(e.frozen().iter().any(|f| f.job == admitted));
+            if late_jobs[0] == admitted {
+                assert_eq!(freezes(&actions), [(1.0, admitted.pgid)]);
+                assert_eq!(resumes(&actions), [(902.0, admitted.pgid)]);
+            } else {
+                // A fresh runaway is frozen before an overdue admitted job is resumed.
+                assert_eq!(
+                    freezes(&actions),
+                    [(1.0, admitted.pgid), (902.0, unqueued.pgid)]
+                );
+                assert!(e.frozen().iter().any(|f| f.job == admitted));
+            }
         }
+    }
+
+    /// A recorded stall: two admitted jobs frozen at `swap headroom < RAM` stayed frozen for
+    /// 38 minutes, and the queue, which waits for frozen work, admitted nothing until they
+    /// were stopped from outside. The swap volume's free space was below RAM before anything
+    /// froze, and the kernel kept pressure at Warn on the frozen jobs' own memory, so the
+    /// arm could not clear while they stayed frozen. An admitted job is never killed below
+    /// the cliff (#39): past the overdue limit it is resumed instead, oldest first, and the
+    /// freeze tier leaves it running while that pressure lasts and it holds its reservation.
+    /// The kill tier still acts, and once the pressure drains a new episode freezes it again.
+    #[test]
+    fn admitted_jobs_frozen_under_lasting_swap_headroom_pressure_resume_when_overdue() {
+        let jobs = [job(10, 100, 18), job(11, 200, 7)];
+        let reservations = [
+            Reservation {
+                pgid: 10,
+                start_us: 100,
+                limit: ReservationLimit::Cold(7 * GIB),
+            },
+            Reservation {
+                pgid: 11,
+                start_us: 200,
+                limit: ReservationLimit::Cold(6 * GIB),
+            },
+        ];
+        // The recorded readings: level 51-53%, pressure Warn, compressor below 60%, swap
+        // headroom about 54 GB on a 96 GB machine, flat for the whole stall. `Normal` is the
+        // same reading at Normal pressure, which is not tight.
+        let run = |e: &mut Engine,
+                   reservations: &[Reservation],
+                   times: std::ops::Range<u32>,
+                   pressure: Pressure,
+                   headroom: u64| {
+            times
+                .flat_map(|t| {
+                    let mut s = sample(f64::from(t), 0.49, 52);
+                    s.pressure = pressure;
+                    s.headroom = headroom;
+                    e.step_with_admissions(&s, reservations, || jobs.to_vec())
+                        .actions
+                        .into_iter()
+                        .map(move |action| (s.time, action))
+                })
+                .collect::<Vec<_>>()
+        };
+        let stalled = || {
+            let mut e = Engine::new(Policy::default());
+            let mut stall = run(&mut e, &reservations, 0..903, Pressure::Warn, 54 * GIB);
+            // One reading at Normal pressure right after the first resume does not end its
+            // exemption: the freeze arm's strikes have not drained.
+            stall.extend(run(
+                &mut e,
+                &reservations,
+                903..904,
+                Pressure::Normal,
+                54 * GIB,
+            ));
+            stall.extend(run(
+                &mut e,
+                &reservations,
+                904..2400,
+                Pressure::Warn,
+                54 * GIB,
+            ));
+            assert_eq!(freezes(&stall), [(1.0, 10), (11.0, 11)], "{stall:?}");
+            assert!(kills(&stall).is_empty(), "{stall:?}");
+            assert_eq!(resumes(&stall), [(902.0, 10), (912.0, 11)], "{stall:?}");
+            e
+        };
+
+        // Swap headroom under 4 GB: the kill tier freezes the resumed runaway again.
+        let mut e = stalled();
+        let cliff = run(&mut e, &reservations, 2400..2402, Pressure::Warn, 3 * GIB);
+        assert_eq!(freezes(&cliff), [(2401.0, 10)], "{cliff:?}");
+
+        // Once freeze pressure has drained, a new episode freezes the runaway as before.
+        let mut e = stalled();
+        let calm = run(
+            &mut e,
+            &reservations,
+            2400..2404,
+            Pressure::Normal,
+            54 * GIB,
+        );
+        assert!(calm.is_empty(), "{calm:?}");
+        let again = run(&mut e, &reservations, 2404..2406, Pressure::Warn, 54 * GIB);
+        assert_eq!(freezes(&again), [(2405.0, 10)], "{again:?}");
+
+        // A job whose reservation has ended (its client went away) is unqueued, and is
+        // frozen again.
+        let mut e = stalled();
+        let lapsed = run(
+            &mut e,
+            &reservations[1..],
+            2400..2401,
+            Pressure::Warn,
+            54 * GIB,
+        );
+        assert_eq!(freezes(&lapsed), [(2400.0, 10)], "{lapsed:?}");
     }
 }
