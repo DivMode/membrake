@@ -203,6 +203,9 @@ pub struct Running {
     cpu_need: u32,
     cold: bool,
     exclusive: Option<ExclusiveAdmission>,
+    /// Taken back from an earlier daemon, which may have let it run alone: one whose need is
+    /// at or over the cap holds new work back as an exclusive admission does.
+    resumed: bool,
     backfill_for: Option<Id>,
     runtime_ms: Option<u64>,
     /// Its process group, once the client has said and the daemon has checked.
@@ -1012,7 +1015,12 @@ impl Scheduler {
     ) {
         out.clear();
         self.now = now;
-        if self.cap.is_none() || self.running.iter().any(|job| job.exclusive.is_some()) {
+        if self.cap.is_none()
+            || self
+                .running
+                .iter()
+                .any(|job| job.exclusive.is_some() || (job.resumed && self.exclusive(job.need)))
+        {
             return;
         }
         let mut reserved = self.reserved();
@@ -1083,46 +1091,86 @@ impl Scheduler {
                     };
                     backfill
                 };
-            let Estimate {
-                need, demand, cold, ..
-            } = estimate;
-            let cpu_need = self.cpu_need(demand);
-            let w = self.waiting.remove(at);
-            if self.running.is_empty() {
-                for job in &mut self.waiting {
-                    job.stalled = false;
-                }
-            }
-            self.running.push(Running {
-                id: w.id,
-                session: w.session,
-                label: w.label,
-                signature: w.signature,
-                since: wall,
-                admitted: now,
-                waited: (wall - w.since).max(0.0),
-                need,
-                cpu_need,
-                cold,
-                exclusive,
-                backfill_for,
-                runtime_ms: demand.runtime_ms,
-                pgid: None,
-                leader_start_us: 0,
-                peak: 0,
-                // Room for the baseline and a full window of one-second live samples.
-                footprints: VecDeque::with_capacity(32),
-                plateau_peak: None,
-                cpu: Cpu::default(),
-            });
-            out.push(w.id);
-            reserved = reserved.saturating_add(need);
-            committed = committed.saturating_add(cpu_need);
+            let job = self.run(at, estimate, wall, now);
+            job.exclusive = exclusive;
+            job.backfill_for = backfill_for;
+            out.push(job.id);
+            reserved = reserved.saturating_add(job.need);
+            committed = committed.saturating_add(job.cpu_need);
             if exclusive.is_some() {
                 self.exclusive_turn = None;
                 break;
             }
         }
+    }
+
+    /// Moves the waiting request at `at` to the running jobs, admitted at `wall` (engine time
+    /// `now`) with the reservation `estimate` gives it.
+    fn run(&mut self, at: usize, estimate: Estimate, wall: f64, now: f64) -> &mut Running {
+        let Estimate {
+            need, demand, cold, ..
+        } = estimate;
+        let cpu_need = self.cpu_need(demand);
+        let w = self.waiting.remove(at);
+        if self.running.is_empty() {
+            for job in &mut self.waiting {
+                job.stalled = false;
+            }
+        }
+        self.running.push(Running {
+            id: w.id,
+            session: w.session,
+            label: w.label,
+            signature: w.signature,
+            since: wall,
+            admitted: now,
+            waited: (wall - w.since).max(0.0),
+            need,
+            cpu_need,
+            cold,
+            exclusive: None,
+            resumed: false,
+            backfill_for: None,
+            runtime_ms: demand.runtime_ms,
+            pgid: None,
+            leader_start_us: 0,
+            peak: 0,
+            // Room for the baseline and a full window of one-second live samples.
+            footprints: VecDeque::with_capacity(32),
+            plateau_peak: None,
+            cpu: Cpu::default(),
+        });
+        let last = self.running.len() - 1;
+        &mut self.running[last]
+    }
+
+    /// The waiting request `id` is a command an earlier daemon admitted, still running as the
+    /// group `pgid` whose leader started at `leader_start_us`: it runs again from then, with the
+    /// reservation it would be given now, whatever the queue holds. `wall` and `now` are the
+    /// wall-clock and engine times of the call. If it was admitted here meanwhile, it just names
+    /// its group. False if `id` is neither waiting nor running.
+    pub(crate) fn resume(
+        &mut self,
+        id: Id,
+        pgid: i32,
+        leader_start_us: u64,
+        wall: f64,
+        now: f64,
+        learned: &dyn Fn(&str) -> Demand,
+    ) -> bool {
+        let Some(at) = self.waiting.iter().position(|w| w.id == id) else {
+            return self.started(id, pgid, leader_start_us);
+        };
+        if self.exclusive_turn.is_some_and(|(head, _)| head == id) {
+            self.exclusive_turn = None;
+        }
+        let estimate = self.estimate(&self.waiting[at], learned);
+        let since = (leader_start_us as f64 / 1e6).min(wall);
+        let job = self.run(at, estimate, since, now - (wall - since));
+        job.resumed = true;
+        job.pgid = Some(pgid);
+        job.leader_start_us = leader_start_us;
+        true
     }
 }
 
@@ -1998,6 +2046,38 @@ mod tests {
         // 19.11 GiB background + 3 × 8.4375 GiB plateau charges + 13 GiB lint
         // fits the 57.6 GiB cap. Replacing even one charge with 15 GiB does not.
         assert_eq!(out, [lint], "all three lanes have a 30 s peak plateau");
+    }
+
+    /// A command taken back from an earlier daemon before the first sample, when there is no
+    /// cap yet, needs more than the cap: the earlier daemon ran it alone, so nothing starts
+    /// beside it, even once its peak has plateaued and its charge alone would leave room.
+    #[test]
+    fn a_resumed_job_over_the_cap_holds_new_work_after_its_peak_plateaus() {
+        let mut q = Scheduler::with_cpu_budget(24 * MILLICORES);
+        let learned = |name: &str| match name {
+            "alpha" => memory(Some(80 * GIB)),
+            _ => memory(Some(GIB)),
+        };
+        let wall = calm(0.0).wall;
+        let alpha = ask_at(&mut q, 1, "alpha", wall);
+        let leader_start_us = ((wall - 120.0) * 1e6) as u64;
+        assert!(q.resume(alpha, 4242, leader_start_us, wall, 0.0, &learned));
+        let beta = ask_at(&mut q, 2, "beta", wall);
+        for t in 0..=90 {
+            let time = f64::from(t);
+            q.observe(alpha, 16 * GIB, time);
+            assert_eq!(
+                step(&mut q, &calm(time), &learned),
+                None,
+                "beta started beside the resumed job at {t} s"
+            );
+        }
+        assert!(
+            q.reserved() < q.cap().unwrap() / 2,
+            "the plateau discount applies, so only the resumed job holds beta back"
+        );
+        q.release(alpha);
+        assert_eq!(step(&mut q, &calm(91.0), &learned), Some(beta));
     }
 
     #[test]
