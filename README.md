@@ -27,6 +27,117 @@
 
 ---
 
+## In plain words
+
+**membrake never limits how much memory a job uses.** A test run that needs 3 GB
+uses 3 GB, and a build that needs 30 GB uses 30 GB. Memory stays fully dynamic.
+
+membrake makes two decisions:
+
+1. **When a job starts.** This applies only to the heavy commands you run through
+   `membrake exec`. If there is room, the job starts at once. If the Mac is nearly
+   full, it waits until something finishes.
+2. **Whether to pause a job.** If the Mac is about to start swapping anyway, it
+   pauses a heavy job in place (nothing is lost) and resumes it when memory frees
+   up. It never pauses apps, system processes, coding agents or terminals; see
+   [What it never touches](#what-it-never-touches).
+
+### The life of a job
+
+```mermaid
+flowchart TD
+    A["You or an agent run<br/>membrake exec -- bun test"] --> B{"Is there room<br/>for its estimate?"}
+    B -- yes --> C["Starts now"]
+    B -- no --> W["Waits in line"]
+    W -->|"something finishes"| B
+    C --> R["Runs and uses as much<br/>memory as it needs"]
+    R -->|"measured every second"| T{"Is the Mac about<br/>to start swapping?"}
+    T -- no --> R
+    T -- yes --> P["Paused in place<br/>(nothing is lost)"]
+    P -->|"memory frees up,<br/>or 15 minutes pass"| R
+    R --> D["Finishes"]
+    D --> H["Its peak memory is saved<br/>for the next time it runs"]
+```
+
+### The estimate is a guess, not a limit
+
+To decide whether there is room *before* a job starts, membrake needs a guess
+of how big the job will get. That guess is the job's **estimate**. It only
+decides when the job starts. Once the job is running, membrake measures what
+it really uses, every second, and works with that.
+
+```mermaid
+flowchart TD
+    J["A job asks to start"] --> O{"Has this exact job<br/>run before?"}
+    O -- yes --> L["Estimate = its own<br/>biggest recent peak + 25%"]
+    O -- no --> S{"Has the same command run<br/>in the same repository?"}
+    S -- yes --> M["Estimate = that history,<br/>but never above the default"]
+    S -- no --> N["Estimate = the default<br/>(about 7 GB on a 96 GB Mac)"]
+```
+
+- **A job membrake has seen before** gets its own biggest peak from its last
+  five runs, plus a 25% margin.
+- **A brand-new job** gets the default: the larger of 4 GB and one eighth of
+  the start line (below). On a 96 GB Mac that is about 7 GB. After its first
+  run, membrake knows its real size.
+- **A new job name for a familiar command** (coding agents invent a new label
+  for nearly every run) can borrow the history of the same command in the same
+  repository, but only to *lower* its estimate below the default, never to
+  raise it. Otherwise a quick 3 GB check would borrow a full 20 GB test suite's
+  peak and wait for room it never needs. That happened, and it is why this
+  rule exists.
+
+### What happens when a guess is wrong
+
+| The guess was… | What happens |
+|---|---|
+| **Too small** (job needs 20 GB, guess was 7 GB) | The job still gets all 20 GB. If that pushes the Mac toward swapping, jobs that outgrew their guess (and heavy jobs started outside the queue) are paused before jobs that stayed within theirs, and they resume when memory frees up. |
+| **Too big** (job needs 3 GB, guess was 7 GB) | The job only starts a little later than it could have. After this run its own history is right. |
+
+### Why not just start everything and use all the RAM?
+
+Because RAM is not all yours. macOS itself, the GPU, the memory compressor and
+the file cache live in the same RAM. Past a certain point, macOS starts moving
+memory to disk (swapping), and then *everything* slows down, your apps included.
+
+membrake stops **starting** new jobs at that point. Jobs already running
+keep growing as they need. On a 96 GB Mac that point measured like this, over
+two days of once-a-second samples:
+
+| Memory still available | How often swap grew |
+|---|---|
+| 40% and more | almost never (about 0.1% of seconds) |
+| 38–39% | never |
+| 37% | 2% of seconds |
+| 36% | 20% of seconds |
+| 35% | 75% of seconds, at 245 MB/s |
+
+So the start line sits at 60% of RAM in use (40% available), just before swapping
+begins. Starting everything at once with no line at all is how the Mac in [Why](#why)
+ended up swapping 75 GB and needing a restart.
+
+```mermaid
+flowchart LR
+    A["0%"] --- B["Room for new jobs"] --- C["60% in use:<br/>new jobs wait"] --- D["~63%: macOS<br/>starts swapping"] --- E["Running jobs<br/>get paused"]
+```
+
+### Where the history lives
+
+membrake is written in Rust. Job histories live in memory, in a hash map, so a
+lookup takes well under a microsecond and never touches the disk. A
+background thread copies them to `/var/db/membrake/sizes.tsv` (up to 1,000
+jobs, about 100 KB) whenever a job finishes and its history changed, so they
+survive a restart. Each line is a job name, its command, and the peaks of its
+last five runs.
+
+### Is anything ever killed?
+
+A job started through `membrake exec` is only ever paused, never killed,
+unless the Mac is about to crash (the compressor at 92% or less than 2 GB of
+swap space left). Heavy processes started *outside* the queue can be stopped
+sooner, because nothing else is holding them back. The details are in
+[How it works](#how-it-works).
+
 ## Why
 
 Run enough parallel work on a Mac and it stops responding. Not slowly: the
