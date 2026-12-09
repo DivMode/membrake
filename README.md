@@ -571,8 +571,14 @@ Requests waiting for the first run's measurement yield their turn. In calm
 memory, if the head is waiting to fit and has waited less than 60 s,
 requests behind it that fit can start in queue order. At 60 s the head
 gets priority. EASY backfilling lets a request behind it start if it fits now and
-its learned runtime, plus a margin of 25% or 250 ms (whichever is greater), puts
-its predicted completion before or at the head's earliest estimated start.
+either its learned runtime, plus a margin of 25% or 250 ms (whichever is greater),
+puts its predicted completion before or at the head's earliest estimated start, or
+it has a learned peak and still fits under the cap alongside the head and the
+reservations still held at that start. Jobs with no learned runtime or past their
+expected end count as still held, and so do earlier backfills for the same head
+unless their margined runtime finishes by then. That check uses the background
+memory measured now; if background use rises before the head's start, the head
+waits for the next completion.
 If no credible completion gives the head a start time, a backfill must fit the
 current memory reservations and leave room for the head. When deciding which running
 jobs could share that room with the head, the scheduler uses 125% of each
