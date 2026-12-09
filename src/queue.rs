@@ -220,6 +220,11 @@ fn with_margin(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(4))
 }
 
+fn backfill_end(now: f64, runtime_ms: u64) -> f64 {
+    let runtime = runtime_ms as f64 / 1000.0;
+    now + runtime + (runtime * 0.25).max(0.25)
+}
+
 fn peak_grew(baseline: u64, peak: u64) -> bool {
     // One twentieth is the maximum 5% increase from the window's starting peak.
     peak > baseline.saturating_add(baseline / 20)
@@ -631,7 +636,10 @@ impl Scheduler {
 
     /// Unknown and overdue jobs promise no release. A known completion only creates a
     /// backfill window if the head can start with every still-committed job present.
-    fn earliest_start(&self, head_need: u64) -> Option<f64> {
+    /// Returns the head's earliest start and the memory still reserved then, keeping
+    /// earlier backfills for this head budgeted unless their margined runtime ends by
+    /// that start.
+    fn earliest_start(&self, head_id: Id, head_need: u64) -> Option<(f64, u64)> {
         let mut completions: Vec<_> = self
             .running
             .iter()
@@ -641,11 +649,27 @@ impl Scheduler {
 
         let mut memory = self.reserved();
         let mut left = self.running.len();
-        for (end, job) in completions {
-            left -= 1;
-            memory = memory.saturating_sub(job.reservation(self.sample_time));
+        let mut i = 0;
+        while i < completions.len() {
+            let end = completions[i].0;
+            while i < completions.len() && completions[i].0.total_cmp(&end).is_eq() {
+                left -= 1;
+                memory = memory.saturating_sub(completions[i].1.reservation(self.sample_time));
+                i += 1;
+            }
             if left == 0 || self.fits_memory(head_need, memory) {
-                return Some(end);
+                let reserved = completions[..i]
+                    .iter()
+                    .filter(|(_, job)| {
+                        job.backfill_for == Some(head_id)
+                            && job
+                                .runtime_ms
+                                .is_none_or(|ms| backfill_end(job.admitted, ms) > end)
+                    })
+                    .fold(memory, |sum, (_, job)| {
+                        sum.saturating_add(job.reservation(self.sample_time))
+                    });
+                return Some((end, reserved));
             }
         }
         None
@@ -908,7 +932,7 @@ impl Scheduler {
                     let start = if self.tight || can_delay_head {
                         None
                     } else {
-                        self.earliest_start(estimate.need)
+                        self.earliest_start(head.id, estimate.need)
                     };
                     let Some(backfill) = self
                         .waiting
@@ -929,11 +953,16 @@ impl Scheduler {
                                 self.below_freeze_minimum(candidate)
                             } else if can_delay_head {
                                 true
-                            } else if let Some(start) = start {
-                                candidate.demand.runtime_ms.is_some_and(|ms| {
-                                    let runtime = ms as f64 / 1000.0;
-                                    now + runtime + (runtime * 0.25).max(0.25) <= start
-                                })
+                            } else if let Some((start, reserved_at_start)) = start {
+                                candidate
+                                    .demand
+                                    .runtime_ms
+                                    .is_some_and(|ms| backfill_end(now, ms) <= start)
+                                    || !candidate.cold
+                                        && self.fits_memory(
+                                            estimate.need.saturating_add(candidate.need),
+                                            reserved_at_start,
+                                        )
                             } else {
                                 self.fits_spare(head.id, estimate.need, candidate)
                             };
@@ -1738,16 +1767,16 @@ mod tests {
     }
 
     #[test]
-    fn easy_backfills_only_jobs_finishing_by_the_heads_earliest_start() {
+    fn easy_backfills_only_jobs_finishing_by_start_when_none_fit_beside_the_head() {
         let mut q = Scheduler::new();
         let learned = |s: &str| {
             let (gib, seconds) = match s {
                 "watch" => (8, None),
                 "blocker" => (16, Some(10)),
                 "head" => (23, Some(2)),
-                "short" => (1, Some(2)),
-                "long" => (1, Some(20)),
-                _ => (1, None),
+                "short" => (2, Some(2)),
+                "long" => (2, Some(20)),
+                _ => (2, None),
             };
             Demand {
                 bytes: Some(gib * GIB),
@@ -1775,6 +1804,212 @@ mod tests {
         q.release(blocker);
         q.step(&calm(10.0), &learned, &mut out);
         assert_eq!(out, [head]);
+    }
+
+    #[test]
+    fn easy_backfills_a_long_job_that_fits_alongside_the_protected_head_at_start() {
+        // A CI gate on a 96 GiB Mac (57.6 GiB cap): ordering ends in 45 s while
+        // api-parallel and workers keep running. unit (head, waited > 60 s) does not
+        // fit now, and api (225 s) will not finish before ordering ends, yet at
+        // ordering's completion:
+        // 0.96 background + 10.8 + 11.2 + 22.0 (unit) + 12.5 (api) = 57.46 GiB < 57.6 GiB.
+        // Without a learned peak, api's size is a placeholder, so it may not use that room.
+        for api_learned in [true, false] {
+            easy_backfill_beside_the_head_at_start(api_learned);
+        }
+    }
+
+    fn easy_backfill_beside_the_head_at_start(api_learned: bool) {
+        let peak = |tenths_gib: u64| (tenths_gib * GIB / 10) * 4 / 5;
+        let learned = |name: &str| {
+            let (tenths_gib, seconds) = match name {
+                "ordering" => (151, 110),
+                "api-parallel" => (108, 300),
+                "workers" => (112, 300),
+                "unit" => (220, 180),
+                "api" if !api_learned => {
+                    return Demand {
+                        bytes: None,
+                        runtime_ms: Some(225_000),
+                        borrowed: false,
+                    };
+                }
+                "api" => (125, 225),
+                _ => unreachable!(),
+            };
+            Demand {
+                runtime_ms: Some(seconds * 1000),
+                ..memory(Some(peak(tenths_gib)))
+            }
+        };
+        let reading = |time| Sample {
+            ram: 96 * GIB,
+            ..at(time, 99)
+        };
+        let mut q = Scheduler::new();
+        let wall0 = reading(0.0).wall;
+        let ordering = ask_ci_at(&mut q, 1, "ordering", wall0);
+        let api_parallel = ask_ci_at(&mut q, 2, "api-parallel", wall0);
+        let workers = ask_ci_at(&mut q, 3, "workers", wall0);
+        let mut out = Vec::new();
+        q.step(&reading(0.0), &learned, &mut out);
+        assert_eq!(out, [ordering, api_parallel, workers]);
+        assert_eq!(q.cap(), Some(96 * GIB * 60 / 100));
+
+        // unit and api arrive in FIFO order; at t = 65 s, unit has waited > 60 s
+        // and ordering is expected to finish 45 s later at t = 110 s.
+        let unit = ask_ci_at(&mut q, 4, "unit", reading(1.0).wall);
+        assert_eq!(step(&mut q, &reading(1.0), &learned), None);
+        let api = ask_ci_at(&mut q, 5, "api", reading(65.0).wall);
+        assert_eq!(
+            step(&mut q, &reading(65.0), &learned),
+            api_learned.then_some(api),
+            "only a learned api fits now and alongside unit when ordering ends"
+        );
+        assert_eq!(q.waiting()[0].id, unit);
+
+        q.release(ordering);
+        let mut out = Vec::new();
+        q.step(&reading(110.0), &learned, &mut out);
+        let expected = if api_learned {
+            vec![unit]
+        } else {
+            vec![unit, api]
+        };
+        assert_eq!(
+            out, expected,
+            "unit starts on time without delay once ordering ends"
+        );
+    }
+
+    #[test]
+    fn easy_backfill_rejects_a_long_job_that_exceeds_the_cap_alongside_the_head_at_start() {
+        let peak = |tenths_gib: u64| (tenths_gib * GIB / 10) * 4 / 5;
+        let learned = |name: &str| {
+            let (tenths_gib, seconds) = match name {
+                "ordering" => (151, 110),
+                "api-parallel" => (108, 300),
+                "workers" => (112, 300),
+                "unit" => (220, 180),
+                // 0.96 background + 10.8 + 11.2 + 22.0 + 13.0 = 57.96 GiB >= 57.6 GiB cap
+                // (while 0.96 + 37.1 + 13.0 = 51.06 GiB fits now).
+                "heavy-api" => (130, 225),
+                _ => unreachable!(),
+            };
+            Demand {
+                runtime_ms: Some(seconds * 1000),
+                ..memory(Some(peak(tenths_gib)))
+            }
+        };
+        let reading = |time| Sample {
+            ram: 96 * GIB,
+            ..at(time, 99)
+        };
+        let mut q = Scheduler::new();
+        let wall0 = reading(0.0).wall;
+        let ordering = ask_ci_at(&mut q, 1, "ordering", wall0);
+        let api_parallel = ask_ci_at(&mut q, 2, "api-parallel", wall0);
+        let workers = ask_ci_at(&mut q, 3, "workers", wall0);
+        let mut out = Vec::new();
+        q.step(&reading(0.0), &learned, &mut out);
+        assert_eq!(out, [ordering, api_parallel, workers]);
+
+        let unit = ask_ci_at(&mut q, 4, "unit", reading(1.0).wall);
+        assert_eq!(step(&mut q, &reading(1.0), &learned), None);
+        let heavy = ask_ci_at(&mut q, 5, "heavy-api", reading(65.0).wall);
+        assert!(
+            q.fits_memory(13 * GIB, q.reserved()),
+            "heavy-api fits alongside the currently running jobs"
+        );
+        assert_eq!(
+            step(&mut q, &reading(65.0), &learned),
+            None,
+            "heavy-api would exceed the cap alongside unit when ordering ends"
+        );
+        assert_eq!(
+            q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
+            [unit, heavy]
+        );
+
+        q.release(ordering);
+        assert_eq!(
+            step(&mut q, &reading(110.0), &learned),
+            Some(unit),
+            "unit starts when ordering ends"
+        );
+        assert_eq!(
+            q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
+            [heavy]
+        );
+    }
+
+    #[test]
+    fn easy_backfill_budgets_earlier_backfills_still_running_at_start() {
+        // Test both a long first backfill (expected_end > start) and a margin-gap first
+        // backfill (expected_end = 105 <= 110, but margined backfill_end = 115 > 110).
+        for first_runtime_s in [225_u64, 40] {
+            let peak = |tenths_gib: u64| (tenths_gib * GIB / 10) * 4 / 5;
+            let learned = |name: &str| {
+                let (tenths_gib, seconds) = match name {
+                    "ordering" => (151, 110),
+                    "api-parallel" => (108, 300),
+                    "workers" => (112, 300),
+                    "unit" => (220, 180),
+                    "first" => (125, first_runtime_s),
+                    // 0.96 + 37.1 + 12.5 + 1.0 = 51.56 GiB fits now,
+                    // but 0.96 + 10.8 + 11.2 + 22.0 + 12.5 + 1.0 = 58.46 >= 57.6 GiB at start.
+                    "second" => (10, 225),
+                    _ => unreachable!(),
+                };
+                Demand {
+                    runtime_ms: Some(seconds * 1000),
+                    ..memory(Some(peak(tenths_gib)))
+                }
+            };
+            let reading = |time| Sample {
+                ram: 96 * GIB,
+                ..at(time, 99)
+            };
+            let mut q = Scheduler::new();
+            let wall0 = reading(0.0).wall;
+            let ordering = ask_ci_at(&mut q, 1, "ordering", wall0);
+            let api_parallel = ask_ci_at(&mut q, 2, "api-parallel", wall0);
+            let workers = ask_ci_at(&mut q, 3, "workers", wall0);
+            let mut out = Vec::new();
+            q.step(&reading(0.0), &learned, &mut out);
+            assert_eq!(out, [ordering, api_parallel, workers]);
+
+            let unit = ask_ci_at(&mut q, 4, "unit", reading(1.0).wall);
+            assert_eq!(step(&mut q, &reading(1.0), &learned), None);
+            let first = ask_ci_at(&mut q, 5, "first", reading(65.0).wall);
+            let second = ask_ci_at(&mut q, 6, "second", reading(65.0).wall);
+            q.step(&reading(65.0), &learned, &mut out);
+            assert_eq!(
+                out,
+                [first],
+                "only the first backfill fits alongside unit (first_runtime_s = {first_runtime_s})"
+            );
+            assert!(
+                q.fits_memory(GIB, q.reserved()),
+                "second still fits now, so only the reservation at start holds it back"
+            );
+            assert_eq!(
+                q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
+                [unit, second]
+            );
+
+            // Even if `first` is still running when ordering ends, unit starts on time.
+            q.release(ordering);
+            assert_eq!(
+                step(&mut q, &reading(110.0), &learned),
+                Some(unit),
+                "unit starts on time alongside the first backfill"
+            );
+            assert_eq!(
+                q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
+                [second]
+            );
+        }
     }
 
     #[test]
@@ -2521,9 +2756,9 @@ mod tests {
         let learned = |name: &str| {
             let (gib, seconds) = match name {
                 "incumbent" => (16, 10),
-                "ci" => (23, 2),
-                "long" => (1, 20),
-                "short" => (1, 2),
+                "ci" => (31, 2),
+                "long" => (2, 20),
+                "short" => (2, 2),
                 _ => unreachable!(),
             };
             Demand {
@@ -2535,7 +2770,9 @@ mod tests {
         let incumbent = ask_at(&mut q, 1, "incumbent", wall);
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(incumbent));
 
-        // Beyond the head's grace period, only the short request can finish before it can start.
+        // Beyond the head's grace period, 20 background + 38.75 ci + 2.5 candidate exceeds the
+        // 60 GiB cap, so neither default request fits beside ci and only the short one can
+        // finish before it starts.
         let long = ask_at(&mut q, 2, "long", wall - 61.0);
         let ci = ask_ci_at(&mut q, 3, "ci", wall - 60.0);
         let short = ask_at(&mut q, 4, "short", wall + 1.0);
@@ -2638,7 +2875,7 @@ mod tests {
                     "watch" => 8,
                     "blocker" => 16,
                     "head" => 23,
-                    _ => 1,
+                    _ => 2,
                 } * GIB,
             ),
             runtime_ms: match s {
