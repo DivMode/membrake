@@ -46,6 +46,7 @@ use crate::wire::{self, Completion, Message, Reply};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -1322,6 +1323,15 @@ impl Conn {
     }
 }
 
+impl Drop for Conn {
+    fn drop(&mut self) {
+        // Shut down the socket before closing the descriptor so the peer observes EOF at once
+        // even if a concurrent child spawn inherited the descriptor during macOS's non-atomic
+        // `accept` + `FD_CLOEXEC` window.
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
 /// What the socket thread needs besides the core.
 struct Ctx<'a> {
     core: &'a Mutex<Core>,
@@ -1675,9 +1685,11 @@ fn accept_some(
             Ok((stream, _)) => {
                 // A client the kernel cannot identify is not served.
                 let Ok(peer) = Peer::of(&stream) else {
+                    let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 };
                 if stream.set_nonblocking(true).is_err() {
+                    let _ = stream.shutdown(Shutdown::Both);
                     continue;
                 }
                 conns.push(Conn {
@@ -1806,6 +1818,12 @@ mod tests {
                 }
             }
             false
+        }
+    }
+
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.stream.shutdown(Shutdown::Both);
         }
     }
 
@@ -2937,6 +2955,61 @@ mod tests {
         ctx.started(&mut real, id, command.pgid());
         assert!(real.started && !real.closing);
         assert_eq!(measured(), Some(command.pgid()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping a closed connection shuts down the socket so the client observes EOF at once
+    /// even if another descriptor to the accepted socket is still open (for example, one
+    /// inherited by a concurrent child process between macOS's `accept` and `FD_CLOEXEC`).
+    #[test]
+    fn closing_a_connection_hangs_up_the_client_even_with_a_duplicated_server_descriptor() {
+        let dir = scratch("hangup-dup");
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("q.sock");
+        let listener = bind(&socket).unwrap();
+        let mut client = Client::connect(&socket);
+        let server = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let peer = Peer::of(&server).unwrap();
+        server.set_nonblocking(true).unwrap();
+        // A second descriptor to the same accepted socket models one a child inherited.
+        let inherited = server.try_clone().unwrap();
+        let mut conn = Conn {
+            stream: server,
+            peer,
+            input: Vec::new(),
+            output: Vec::new(),
+            id: None,
+            told: None,
+            told_at: Instant::now(),
+            go_at: None,
+            started: false,
+            closing: false,
+            dead: false,
+        };
+        conn.refuse("that is not the group of the command you were let go");
+        conn.flush();
+        assert!(conn.dead);
+        drop(conn);
+
+        assert_eq!(
+            client.next(),
+            "ERROR\tthat is not the group of the command you were let go"
+        );
+        let mut buf = [0u8; 16];
+        let got = client.stream.read(&mut buf);
+        assert!(
+            matches!(got, Ok(0)),
+            "client did not observe EOF while the duplicated server descriptor stayed open: {got:?}"
+        );
+        drop(inherited);
         let _ = fs::remove_dir_all(&dir);
     }
 
