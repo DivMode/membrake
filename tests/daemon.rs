@@ -482,6 +482,7 @@ impl Script {
                 ram: 96 << 30,
                 level,
                 pressure: Pressure::Normal,
+                vm: None,
             };
             // The derived columns are informational; the daemon reads the raw ones.
             let step = Step {

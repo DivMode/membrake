@@ -245,24 +245,48 @@ fn admission_notes(view: &Snapshot, admitted: &[Id], dry_run: bool, out: &mut Ve
 // ---------------------------------------------------------------------------------------
 // The files
 
-/// The cap in bytes, when it was learned (Unix seconds), and the machine's RAM in bytes.
+/// Which accounting basis a stored cap was learned on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapBasis {
+    Level,
+    Vm,
+}
+
+/// The cap in bytes, when it was learned (Unix seconds), the machine's RAM in bytes,
+/// and the accounting basis it belongs to.
 #[derive(Clone, Copy)]
 struct StoredCap {
     bytes: u64,
     wall: f64,
     ram: u64,
+    basis: CapBasis,
 }
 
 impl StoredCap {
     fn parse(text: &str) -> Option<Self> {
         let mut fields = text.split_whitespace();
-        let cap = Self {
-            bytes: fields.next()?.parse().ok()?,
-            wall: fields.next()?.parse().ok()?,
-            ram: fields.next()?.parse().ok()?,
+        let bytes = fields.next()?.parse().ok()?;
+        let wall = fields.next()?.parse().ok()?;
+        let ram = fields.next()?.parse().ok()?;
+        let basis = match fields.next() {
+            None => CapBasis::Level,
+            Some("vm") => CapBasis::Vm,
+            Some(_) => return None,
         };
-        fields.next().is_none().then_some(cap)
+        fields.next().is_none().then_some(Self {
+            bytes,
+            wall,
+            ram,
+            basis,
+        })
     }
+}
+
+/// Action for the learned-cap file: write a lowered cap, or clear it once probing reaches ceiling.
+#[derive(Clone, Copy)]
+enum CapFile {
+    Write(StoredCap),
+    Clear,
 }
 
 /// What the broker asks the thread that writes its files to do.
@@ -271,7 +295,7 @@ enum FileWork {
     Status(String),
     /// The sizes learned so far, to be written as they are.
     Sizes(Arc<Sizes>),
-    Cap(StoredCap),
+    Cap(CapFile),
     /// Remove the status file: the broker is going.
     Remove,
     /// Answer once everything before this is done.
@@ -297,7 +321,7 @@ struct FileWriter {
     /// The latest snapshot of each file that is not on disk yet.
     unwritten_status: Option<String>,
     unwritten_sizes: Option<Arc<Sizes>>,
-    unwritten_cap: Option<StoredCap>,
+    unwritten_cap: Option<CapFile>,
     retry_every: Duration,
     last_try: Instant,
     failures: Failures,
@@ -374,9 +398,26 @@ impl FileWriter {
                 self.unwritten_sizes = None;
             }
         }
-        if let Some(StoredCap { bytes, wall, ram }) = self.unwritten_cap {
-            let text = format!("{bytes}\t{wall}\t{ram}\n");
-            let result = write_atomic(&self.cap, &self.cap_tmp, text.as_bytes());
+        if let Some(action) = self.unwritten_cap {
+            let result = match action {
+                CapFile::Write(StoredCap {
+                    bytes,
+                    wall,
+                    ram,
+                    basis,
+                }) => {
+                    let text = match basis {
+                        CapBasis::Level => format!("{bytes}\t{wall}\t{ram}\n"),
+                        CapBasis::Vm => format!("{bytes}\t{wall}\t{ram}\tvm\n"),
+                    };
+                    write_atomic(&self.cap, &self.cap_tmp, text.as_bytes())
+                }
+                CapFile::Clear => match fs::remove_file(&self.cap) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                },
+            };
             if self.failures.worked(result, &self.cap) {
                 self.unwritten_cap = None;
             }
@@ -458,8 +499,8 @@ pub struct Broker {
     written: String,
     /// Read on startup and checked against the first sample.
     stored_cap: Option<StoredCap>,
-    /// The latest learned cap awaiting a turn in the writer's queue.
-    unoffered_cap: Option<StoredCap>,
+    /// The latest learned-cap update awaiting a turn in the writer's queue.
+    unoffered_cap: Option<CapFile>,
     /// Wall time of the last cap handed to the writer.
     cap_offered_at: f64,
     /// The admissions to measure this tick: the request, the group, and when its leader
@@ -703,6 +744,12 @@ impl Broker {
             occupancy: s.occupancy(),
             tight,
             frozen,
+            vm: s.vm,
+        };
+        let basis = if sample.vm.is_some() {
+            CapBasis::Vm
+        } else {
+            CapBasis::Level
         };
         let freeze_pressure =
             policy.freeze_pressure(s, tight) || s.pressure == signals::Pressure::Critical;
@@ -712,12 +759,13 @@ impl Broker {
             core.scheduled_at = self.sample_started;
             let lost = core.take_notes(&mut notes);
             if let Some(cap) = self.stored_cap.take()
+                && cap.basis == basis
                 && cap.ram == sample.ram
                 && (0.0..=CAP_MAX_AGE_SECONDS).contains(&(sample.wall - cap.wall))
             {
                 core.sched.restore_cap(cap.bytes, &sample, policy);
             }
-            let previous_cap = core.sched.cap();
+            let previous_learned = core.sched.learned_cap();
             let sizes = &core.sizes;
             let learned = |signature: &str| sizes.demand(signature);
             let now = s.time + self.sample_started.elapsed().as_secs_f64();
@@ -730,15 +778,17 @@ impl Broker {
                 &mut self.admitted,
             );
             if !self.dry_run {
-                // A calm first sample initializes the cap. Only learning and probes date it.
-                if let Some(bytes) = core.sched.cap()
-                    && previous_cap != Some(bytes)
-                    && (previous_cap.is_some() || sample.tight)
-                {
-                    self.unoffered_cap = Some(StoredCap {
-                        bytes,
-                        wall: sample.wall,
-                        ram: sample.ram,
+                // Only persist a lowered learned cap; when probing returns to the ceiling,
+                // clear cap.tsv so a restart begins at the live ceiling instead of an old one.
+                if previous_learned != core.sched.learned_cap() {
+                    self.unoffered_cap = Some(match core.sched.learned_cap() {
+                        Some(bytes) => CapFile::Write(StoredCap {
+                            bytes,
+                            wall: sample.wall,
+                            ram: sample.ram,
+                            basis,
+                        }),
+                        None => CapFile::Clear,
                     });
                 }
                 notes.extend(core.sched.new_stalls(sample.wall).map(|job| {
@@ -1680,6 +1730,7 @@ mod tests {
             ram: 96 << 30,
             level,
             pressure: Pressure::Normal,
+            vm: None,
         }
     }
 
@@ -1970,7 +2021,7 @@ mod tests {
             for sibling in learned {
                 assert_eq!(
                     sibling.need,
-                    peak + peak / 4,
+                    peak + peak.div_ceil(10),
                     "{} after DONE",
                     sibling.label
                 );
@@ -2152,7 +2203,7 @@ mod tests {
         );
         let mut sample = reading(100.0, 35);
         sample.segments = 0.1;
-        sample.headroom = sample.ram - 1;
+        sample.headroom = Policy::default().freeze_headroom - 1;
         let notes = broker.tick(&sample, true, false);
         assert!(
             notes.iter().any(|(kind, text)| {
@@ -2543,6 +2594,7 @@ mod tests {
             occupancy: 0.0,
             tight: false,
             frozen: false,
+            vm: None,
         };
         let admit = |core: &mut Core, signature: &str| {
             let id = core.sched.enqueue(
@@ -2830,6 +2882,7 @@ mod tests {
                 occupancy: 0.0,
                 tight: false,
                 frozen: false,
+                vm: None,
             };
             core.sched.step(
                 &sample,
@@ -2918,6 +2971,7 @@ mod tests {
                 occupancy: 0.0,
                 tight: false,
                 frozen: false,
+                vm: None,
             },
             &|sig| crate::sizes::Demand {
                 bytes: Some(if sig == "build" { 4 * GIB } else { 12 * GIB }),
@@ -3010,9 +3064,9 @@ mod tests {
             let mut core = lock(&broker.core);
             let sizes = Arc::make_mut(&mut core.sizes);
             for (name, gib, runtime) in [
-                ("watch", 8, None),
-                ("blocker", 16, Some(10_000)),
-                ("head", 22, None),
+                ("watch", 10, None),
+                ("blocker", 18, Some(10_000)),
+                ("head", 24, None),
                 ("late", 1, Some(500)),
             ] {
                 sizes.record_usage(name, gib << 30, runtime);
@@ -3041,6 +3095,7 @@ mod tests {
                     occupancy: 0.0,
                     tight: false,
                     frozen: false,
+                    vm: None,
                 },
                 &|name| sizes.demand(name),
                 &mut Vec::new(),
@@ -3359,5 +3414,99 @@ mod tests {
         let mut again = Vec::new();
         assert_eq!(guard.take_notes(&mut again), 0, "counted once");
         assert!(again.is_empty());
+    }
+
+    #[test]
+    fn vm_basis_ignores_legacy_level_cap_file_and_round_trips_vm_cap() {
+        use crate::queue::GIB;
+        use crate::signals::VmMemory;
+
+        let dir = scratch("vm-cap-migration");
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("q.sock");
+        let wall = signals::wall();
+        let ram = 96 * GIB;
+        // A legacy 3-column level-basis cap (57.6 GiB) written by an older daemon.
+        fs::write(dir.join(CAP_FILE), format!("{}\t{wall}\t{ram}\n", 57 * GIB)).unwrap();
+
+        let vm = VmMemory {
+            wired: 6 * GIB,
+            internal: 40 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        let vm_reading = |time: f64, level: i32, vm: VmMemory| Signals {
+            vm: Some(vm),
+            ..reading(time, level)
+        };
+
+        let mut b = Broker::start(Options {
+            socket: socket.clone(),
+            state_dir: dir.clone(),
+            dry_run: false,
+        })
+        .unwrap();
+        let s0 = vm_reading(1.0, 80, vm);
+        b.tick(&s0, false, false);
+        let cap0 = lock(&b.core).sched.cap().unwrap();
+        assert!(
+            cap0 > 120 * GIB,
+            "legacy 57 GiB level-basis cap must be ignored on Vm basis; got {cap0}"
+        );
+
+        // Now write a valid 4-column vm-basis cap below ceiling and verify it restores,
+        // and that probing back to the ceiling clears cap.tsv instead of saving the ceiling.
+        drop(b);
+        let stored_vm_cap = 125 * GIB;
+        fs::write(
+            dir.join(CAP_FILE),
+            format!("{stored_vm_cap}\t{wall}\t{ram}\tvm\n"),
+        )
+        .unwrap();
+        let mut b2 = Broker::start(Options {
+            socket: socket.clone(),
+            state_dir: dir.clone(),
+            dry_run: false,
+        })
+        .unwrap();
+        b2.tick(&vm_reading(2.0, 80, vm), false, false);
+        assert_eq!(lock(&b2.core).sched.cap(), Some(stored_vm_cap));
+        assert_eq!(lock(&b2.core).sched.learned_cap(), Some(stored_vm_cap));
+
+        // Start one job and block a second behind the lowered cap so one probe climbs to ceiling.
+        {
+            let mut guard = lock(&b2.core);
+            let sizes = Arc::make_mut(&mut guard.sizes);
+            sizes.record("first", 10 * GIB);
+            sizes.record("big", 65 * GIB);
+            guard.sched.enqueue(
+                1,
+                "first".into(),
+                "first".into(),
+                RequestClass::Default,
+                signals::wall(),
+            );
+            guard.sched.enqueue(
+                2,
+                "big".into(),
+                "big".into(),
+                RequestClass::Default,
+                signals::wall(),
+            );
+        }
+        b2.tick(&vm_reading(3.0, 80, vm), false, false);
+        assert_eq!(lock(&b2.core).sched.running().len(), 1);
+        assert_eq!(lock(&b2.core).sched.waiting().len(), 1);
+        let mut s_probe = vm_reading(3.0 + crate::queue::PROBE_AFTER + 1.0, 80, vm);
+        s_probe.wall += crate::queue::PROBE_AFTER + 1.0;
+        b2.tick(&s_probe, false, false);
+        assert_eq!(lock(&b2.core).sched.learned_cap(), None);
+        drop(b2);
+        assert!(
+            !dir.join(CAP_FILE).exists(),
+            "probing back to ceiling must clear cap.tsv so restarts do not clamp to an old ceiling"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

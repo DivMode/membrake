@@ -703,6 +703,7 @@ pub fn parse_row(line: &str) -> Result<Row, String> {
             ram: int(6)?,
             level: i32::try_from(int(7)?).map_err(|_| "level out of range".to_string())?,
             pressure: Pressure::from_raw(int(8)?),
+            vm: None,
         },
         jobs,
         reservations: match f.len() {
@@ -881,6 +882,7 @@ mod tests {
             ram: 96 << 30,
             level,
             pressure: Pressure::Normal,
+            vm: None,
         }
     }
 

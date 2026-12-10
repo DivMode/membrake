@@ -6,6 +6,7 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::mem::MaybeUninit;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The kernel declares the compressor exhausted at 98% of either limit.
@@ -33,6 +34,21 @@ impl Pressure {
     }
 }
 
+/// Physical and compressed anonymous memory from `host_statistics64(HOST_VM_INFO64)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmMemory {
+    /// Non-pageable kernel and wired memory (`wire_count`).
+    pub wired: u64,
+    /// Uncompressed non-purgeable anonymous memory (`internal_page_count - purgeable_count`).
+    pub internal: u64,
+    /// Physical RAM occupied by the in-memory compressor (`compressor_page_count`).
+    pub comp_occ: u64,
+    /// Uncompressed size of pages currently held in the in-memory compressor (excludes swap).
+    pub comp_uncomp: u64,
+    /// Uncompressed size of compressed pages currently stored in swap (`swapped_count`).
+    pub comp_swapped: u64,
+}
+
 /// One raw reading. Pressure decisions belong to the engine.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Signals {
@@ -53,6 +69,8 @@ pub struct Signals {
     /// `kern.memorystatus_level`: percent of memory the kernel counts as available.
     pub level: i32,
     pub pressure: Pressure,
+    /// VM page breakdown for real-memory queue admission; `None` in legacy recordings.
+    pub vm: Option<VmMemory>,
 }
 
 impl Signals {
@@ -164,9 +182,127 @@ fn free_bytes(path: &CStr) -> Result<u64, ReadError> {
     Ok(st.f_bavail * u64::from(st.f_bsize))
 }
 
+const HOST_VM_INFO64: libc::c_int = 4;
+const HOST_VM_INFO64_REV1_COUNT: u32 = 38;
+const HOST_VM_INFO64_REV2_COUNT: u32 = 40;
+
+#[repr(C)]
+#[derive(Default)]
+struct VmStatistics64 {
+    free_count: u32,
+    active_count: u32,
+    inactive_count: u32,
+    wire_count: u32,
+    zero_fill_count: u64,
+    reactivations: u64,
+    pageins: u64,
+    pageouts: u64,
+    faults: u64,
+    cow_faults: u64,
+    lookups: u64,
+    hits: u64,
+    purges: u64,
+    purgeable_count: u32,
+    speculative_count: u32,
+    decompressions: u64,
+    compressions: u64,
+    swapins: u64,
+    swapouts: u64,
+    compressor_page_count: u32,
+    throttled_count: u32,
+    external_page_count: u32,
+    internal_page_count: u32,
+    total_uncompressed_pages_in_compressor: u64,
+    swapped_count: u64,
+}
+
+const _: () = assert!(
+    size_of::<VmStatistics64>() == HOST_VM_INFO64_REV2_COUNT as usize * size_of::<libc::c_int>()
+);
+
+unsafe extern "C" {
+    fn mach_host_self() -> u32;
+    fn host_statistics64(
+        host_priv: u32,
+        flavor: libc::c_int,
+        host_info_out: *mut libc::c_int,
+        host_info_out_cnt: *mut u32,
+    ) -> libc::c_int;
+}
+
+fn page_size() -> Result<u64, ReadError> {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    if let Some(&size) = PAGE_SIZE.get() {
+        return Ok(size);
+    }
+    let size = sysctl_u64(c"vm.pagesize")?;
+    if size == 0 {
+        return Err(ReadError {
+            what: "vm.pagesize",
+            source: std::io::Error::other("zero page size"),
+        });
+    }
+    let _ = PAGE_SIZE.set(size);
+    Ok(size)
+}
+
+fn vm_memory(swap_used: u64) -> Result<VmMemory, ReadError> {
+    // Cache the host send right once so 1 Hz polling never leaks Mach port user references.
+    static HOST: OnceLock<u32> = OnceLock::new();
+    let host = *HOST.get_or_init(|| {
+        // SAFETY: `mach_host_self` has no preconditions.
+        unsafe { mach_host_self() }
+    });
+    let page = page_size()?;
+    let mut vm = VmStatistics64::default();
+    let mut count = HOST_VM_INFO64_REV2_COUNT;
+    // SAFETY: `vm` has the exact layout and `integer_t` count of `vm_statistics64` rev2.
+    let rc = unsafe { host_statistics64(host, HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
+    if rc != 0 {
+        return Err(ReadError {
+            what: "host_statistics64(HOST_VM_INFO64)",
+            source: std::io::Error::other(format!("kern_return_t {rc}")),
+        });
+    }
+    if count < HOST_VM_INFO64_REV1_COUNT {
+        return Err(ReadError {
+            what: "host_statistics64(HOST_VM_INFO64)",
+            source: std::io::Error::other(format!("short count {count}")),
+        });
+    }
+    let bytes = |pages: u64| pages.saturating_mul(page);
+    let swapped = (count >= HOST_VM_INFO64_REV2_COUNT).then_some(bytes(vm.swapped_count));
+    // Prefer `vm.compressor.pages_compressed_incore` so in-RAM uncompressed pages are never
+    // inflated by swapped segments (on XNU revisions where `total_uncompressed_pages_in_compressor`
+    // includes swap) and never double-subtracted (on XNU revisions where it already tracks in-core).
+    let (comp_uncomp, comp_swapped) =
+        if let Ok(incore) = sysctl_u64(c"vm.compressor.pages_compressed_incore") {
+            (bytes(incore), swapped.unwrap_or(0))
+        } else if let Some(swapped) = swapped {
+            let total = bytes(vm.total_uncompressed_pages_in_compressor);
+            (total.saturating_sub(swapped), swapped)
+        } else if swap_used > 0 {
+            // REV1-only kernel with active swap: keep full total in `used()` via `comp_swapped`
+            // while withholding `comp_uncomp` so the ceiling falls back to the default ratio.
+            (0, bytes(vm.total_uncompressed_pages_in_compressor))
+        } else {
+            (bytes(vm.total_uncompressed_pages_in_compressor), 0)
+        };
+    Ok(VmMemory {
+        wired: bytes(u64::from(vm.wire_count)),
+        internal: bytes(u64::from(
+            vm.internal_page_count.saturating_sub(vm.purgeable_count),
+        )),
+        comp_occ: bytes(u64::from(vm.compressor_page_count)),
+        comp_uncomp,
+        comp_swapped,
+    })
+}
+
 /// Takes one reading. Fails, naming the call, if the kernel refuses any of them.
 pub fn read() -> Result<Signals, ReadError> {
     let swap = swap_usage()?;
+    let vm = vm_memory(swap.xsu_used)?;
     Ok(Signals {
         time: uptime(),
         wall: wall(),
@@ -183,6 +319,7 @@ pub fn read() -> Result<Signals, ReadError> {
         ram: sysctl_u64(c"hw.memsize")?,
         level: i32::try_from(sysctl_u64(c"kern.memorystatus_level")? & 0xFFFF_FFFF).unwrap_or(0),
         pressure: Pressure::from_raw(sysctl_u64(c"kern.memorystatus_vm_pressure_level")?),
+        vm: Some(vm),
     })
 }
 
@@ -205,5 +342,13 @@ mod tests {
         assert!(s.headroom > 0);
         assert!(s.wall > 1.7e9);
         assert!(s.time > 0.0 && s.time < s.wall);
+        let vm = s.vm.expect("live reading populates VM memory statistics");
+        assert!(vm.wired > 0 && vm.wired < s.ram, "wired {}", vm.wired);
+        assert!(
+            vm.internal > 0 && vm.internal < s.ram,
+            "internal {}",
+            vm.internal
+        );
+        assert!(vm.comp_occ < s.ram, "comp_occ {}", vm.comp_occ);
     }
 }
