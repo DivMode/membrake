@@ -3432,6 +3432,7 @@ mod tests {
         let vm = VmMemory {
             wired: 6 * GIB,
             internal: 40 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,

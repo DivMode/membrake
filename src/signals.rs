@@ -41,6 +41,8 @@ pub struct VmMemory {
     pub wired: u64,
     /// Uncompressed non-purgeable anonymous memory (`internal_page_count - purgeable_count`).
     pub internal: u64,
+    /// File-backed cache pages (`external_page_count`).
+    pub external: u64,
     /// Physical RAM occupied by the in-memory compressor (`compressor_page_count`).
     pub comp_occ: u64,
     /// Uncompressed size of pages currently held in the in-memory compressor (excludes swap).
@@ -293,6 +295,7 @@ fn vm_memory(swap_used: u64) -> Result<VmMemory, ReadError> {
         internal: bytes(u64::from(
             vm.internal_page_count.saturating_sub(vm.purgeable_count),
         )),
+        external: bytes(u64::from(vm.external_page_count)),
         comp_occ: bytes(u64::from(vm.compressor_page_count)),
         comp_uncomp,
         comp_swapped,
@@ -349,6 +352,7 @@ mod tests {
             "internal {}",
             vm.internal
         );
+        assert!(vm.external < s.ram, "external {}", vm.external);
         assert!(vm.comp_occ < s.ram, "comp_occ {}", vm.comp_occ);
     }
 }

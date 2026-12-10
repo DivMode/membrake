@@ -40,6 +40,16 @@ const COLD_PLATEAU_SECONDS: f64 = 30.0;
 /// Readings a plateau needs inside its window (the sampler runs once a second), so a gap in
 /// sampling cannot pass for a flat peak.
 const COLD_PLATEAU_SAMPLES: usize = 20;
+/// Recent rolling window over which a plateaued job's footprint must stay below its peak
+/// before its admission reservation decays toward `with_margin(recent_max)`.
+const DECAY_WINDOW_SECONDS: f64 = 20.0;
+/// Minimum readings in `DECAY_WINDOW_SECONDS` so sampling gaps cannot pass for a drop.
+const DECAY_WINDOW_SAMPLES: usize = 15;
+/// Smooth linear ramp duration from `with_margin(peak)` down to the decay target (seconds).
+const DECAY_RAMP_SECONDS: f64 = 15.0;
+/// Floor for post-peak reservation decay as a fraction (`1 / DECAY_FLOOR_DIVISOR` = 20%)
+/// of `with_margin(peak)`.
+const DECAY_FLOOR_DIVISOR: u64 = 5;
 
 pub type Id = u64;
 
@@ -266,6 +276,10 @@ pub struct Running {
     footprints: VecDeque<Footprint>,
     /// The peak when the plateau first qualified for a lower admission charge.
     plateau_peak: Option<NonZeroU64>,
+    /// Smoothly decayed admission charge once recent footprint stays strictly below `peak`.
+    decayed_charge: Option<u64>,
+    /// Lowest recent-window max achieved while decaying; >5% regrowth above this snaps back.
+    decay_ref: Option<u64>,
 }
 
 fn with_margin(bytes: u64) -> u64 {
@@ -293,7 +307,7 @@ impl Running {
                 .is_some_and(|sample| sample.time == sample_time)
             && self.has_plateaued()
         {
-            measured
+            self.decayed_charge.map_or(measured, |d| d.min(measured))
         } else {
             self.need.max(measured)
         }
@@ -311,8 +325,59 @@ impl Running {
                 })
     }
 
+    fn recent_window_max(&self, now: f64) -> Option<u64> {
+        let start = self
+            .footprints
+            .iter()
+            .rposition(|sample| now - sample.time >= DECAY_WINDOW_SECONDS)?;
+        if self.footprints.len() - start < DECAY_WINDOW_SAMPLES {
+            return None;
+        }
+        self.footprints
+            .iter()
+            .skip(start)
+            .map(|sample| sample.bytes)
+            .max()
+    }
+
+    fn update_decay(&mut self, now: f64, prev_time: Option<f64>) {
+        if self.plateau_peak.is_none() || !self.has_plateaued() {
+            self.decayed_charge = None;
+            self.decay_ref = None;
+            return;
+        }
+        let Some(recent_max) = self.recent_window_max(now) else {
+            self.decayed_charge = None;
+            self.decay_ref = None;
+            return;
+        };
+        let peak_charge = with_margin(self.peak);
+        let floor = peak_charge / DECAY_FLOOR_DIVISOR;
+        let target = with_margin(recent_max).max(floor).min(peak_charge);
+        if self.decayed_charge.is_none() && !peak_grew(recent_max, self.peak) {
+            return;
+        }
+        if target >= peak_charge {
+            self.decayed_charge = None;
+            self.decay_ref = None;
+            return;
+        }
+        self.decay_ref = Some(self.decay_ref.map_or(recent_max, |r| r.min(recent_max)));
+        let current = self.decayed_charge.unwrap_or(peak_charge);
+        if target >= current {
+            self.decayed_charge = Some(target);
+        } else {
+            let dt = prev_time.map_or(1.0, |prev| (now - prev).clamp(0.0, DECAY_RAMP_SECONDS));
+            let span = peak_charge - target;
+            let step = ((span as f64) * (dt / DECAY_RAMP_SECONDS)).ceil() as u64;
+            self.decayed_charge = Some(current.saturating_sub(step).max(target));
+        }
+    }
+
     fn restart_plateau(&mut self) {
         self.plateau_peak = None;
+        self.decayed_charge = None;
+        self.decay_ref = None;
         let older = self.footprints.len().saturating_sub(1);
         self.footprints.drain(..older);
     }
@@ -409,6 +474,7 @@ pub struct Place {
     pub label: String,
     pub class: RequestClass,
     pub(crate) stalled: bool,
+    runtime_ms: Option<u64>,
 }
 
 /// A command that has been told to start, as it is shown to the world.
@@ -441,6 +507,33 @@ pub struct Snapshot {
     pub running: Vec<Admitted>,
 }
 
+/// Total admission priority order (smaller = admitted first):
+/// 1. Request class (`Ci` before `Default`).
+/// 2. Aged requests (`waited >= HEAD_PRIORITY_WAIT_SECONDS`) ahead of young requests,
+///    bounding wait time so shorter jobs cannot starve.
+/// 3. Among young requests in the same class, longest learned runtime first (LPT) to
+///    minimize batch makespan; aged requests stay strictly FIFO.
+/// 4. First-attempt timestamp (`since`), then arrival id (`id`) as a unique tie-breaker.
+fn waiting_priority_cmp(
+    a: (RequestClass, f64, Option<u64>, Id),
+    b: (RequestClass, f64, Option<u64>, Id),
+    wall: f64,
+) -> std::cmp::Ordering {
+    let a_aged = wall - a.1 >= HEAD_PRIORITY_WAIT_SECONDS;
+    let b_aged = wall - b.1 >= HEAD_PRIORITY_WAIT_SECONDS;
+    a.0.cmp(&b.0)
+        .then_with(|| b_aged.cmp(&a_aged))
+        .then_with(|| {
+            if a_aged {
+                std::cmp::Ordering::Equal
+            } else {
+                b.2.unwrap_or(0).cmp(&a.2.unwrap_or(0))
+            }
+        })
+        .then_with(|| a.1.total_cmp(&b.1))
+        .then_with(|| a.3.cmp(&b.3))
+}
+
 /// Makes `rows` exactly `len` long, keeping the rows (and what they own) it already has.
 fn refit<T: Default>(rows: &mut Vec<T>, len: usize) {
     rows.truncate(len);
@@ -469,8 +562,9 @@ pub struct Scheduler {
     ram: u64,
     /// Background memory averaged over the last `USED_WINDOW`.
     used: u64,
-    /// Engine time of the latest admission decision, and the last sample's stop conditions.
+    /// Engine time of the latest admission decision, wall clock for aging, and stop conditions.
     now: f64,
+    wall: f64,
     tight: bool,
     frozen: bool,
     /// The last time memory was tight or the cap was probed: what the 60 s count runs from.
@@ -505,6 +599,7 @@ impl Scheduler {
             ram: 0,
             used: 0,
             now: 0.0,
+            wall: 0.0,
             tight: false,
             frozen: false,
             quiet_since: 0.0,
@@ -614,6 +709,10 @@ impl Scheduler {
             return;
         }
         if let Some(job) = self.running.iter_mut().find(|r| r.id == id) {
+            let prev_time = job.footprints.back().map(|sample| sample.time);
+            let decay_regrew = job
+                .decay_ref
+                .is_some_and(|baseline| peak_grew(baseline, bytes));
             while job
                 .footprints
                 .get(1)
@@ -622,19 +721,21 @@ impl Scheduler {
                 job.footprints.pop_front();
             }
             job.peak = job.peak.max(bytes);
-            let discount_not_before = if job
-                .footprints
-                .front()
-                .zip(job.plateau_peak)
-                .is_some_and(|(first, plateau)| peak_grew(first.peak.min(plateau.get()), job.peak))
-            {
-                job.plateau_peak = None;
-                now + COLD_PLATEAU_SECONDS
-            } else {
-                job.footprints
-                    .back()
-                    .map_or(now, |sample| sample.discount_not_before)
-            };
+            let discount_not_before =
+                if decay_regrew
+                    || job.footprints.front().zip(job.plateau_peak).is_some_and(
+                        |(first, plateau)| peak_grew(first.peak.min(plateau.get()), job.peak),
+                    )
+                {
+                    job.plateau_peak = None;
+                    job.decayed_charge = None;
+                    job.decay_ref = None;
+                    now + COLD_PLATEAU_SECONDS
+                } else {
+                    job.footprints
+                        .back()
+                        .map_or(now, |sample| sample.discount_not_before)
+                };
             job.footprints.push_back(Footprint {
                 time: now,
                 bytes,
@@ -644,6 +745,7 @@ impl Scheduler {
             if job.plateau_peak.is_none() && now >= discount_not_before && job.has_plateaued() {
                 job.plateau_peak = NonZeroU64::new(job.peak);
             }
+            job.update_decay(now, prev_time);
         }
     }
 
@@ -690,11 +792,28 @@ impl Scheduler {
     }
 
     /// Siblings waiting for a profile or a peak plateau yield their turn.
-    fn next_for_admission(&self, learned: &dyn Fn(&str) -> Demand) -> Option<(usize, Estimate)> {
-        self.waiting.iter().enumerate().find_map(|(at, job)| {
-            let estimate = self.estimate(job, learned);
-            (!estimate.measuring).then_some((at, estimate))
-        })
+    /// Within a class, aged requests stay FIFO while young requests prefer longest learned
+    /// runtime first (LPT) to minimize batch makespan.
+    fn next_for_admission(
+        &self,
+        wall: f64,
+        learned: &dyn Fn(&str) -> Demand,
+    ) -> Option<(usize, Estimate)> {
+        self.waiting
+            .iter()
+            .enumerate()
+            .filter_map(|(at, job)| {
+                let estimate = self.estimate(job, learned);
+                (!estimate.measuring).then_some((at, job, estimate))
+            })
+            .min_by(|(_, a, ae), (_, b, be)| {
+                waiting_priority_cmp(
+                    (a.class, a.since, ae.demand.runtime_ms, a.id),
+                    (b.class, b.since, be.demand.runtime_ms, b.id),
+                    wall,
+                )
+            })
+            .map(|(at, _, estimate)| (at, estimate))
     }
 
     fn reserved(&self) -> u64 {
@@ -785,10 +904,11 @@ impl Scheduler {
     fn fits_spare(&self, head_id: Id, head_need: u64, candidate: Estimate) -> bool {
         let mut memory = head_need.saturating_add(candidate.need);
         for job in &self.running {
+            let current = job.reservation(self.sample_time);
             if job.backfill_for == Some(head_id)
-                || self.fits_memory(head_need, with_margin(job.peak))
+                || self.fits_memory(head_need, with_margin(job.peak).min(current))
             {
-                memory = memory.saturating_add(job.reservation(self.sample_time));
+                memory = memory.saturating_add(current);
             }
         }
         self.fits_memory(memory, 0)
@@ -824,23 +944,44 @@ impl Scheduler {
         })
     }
 
-    /// Copies the queue in reservation order and each admitted job's current reservation.
+    /// Copies the queue in admission priority order and each admitted job's current reservation.
     pub fn snapshot(&self, learned: &dyn Fn(&str) -> Demand, out: &mut Snapshot) {
         out.ram = self.ram;
         out.cap = self.cap.unwrap_or(0);
         out.used = self.used;
         refit(&mut out.waiting, self.waiting.len());
         let reserved = self.reserved();
-        let mut head_seen = false;
-        for (index, (w, place)) in self.waiting.iter().zip(&mut out.waiting).enumerate() {
-            let position = index + 1;
+        for (w, place) in self.waiting.iter().zip(&mut out.waiting) {
             place.id = w.id;
-            place.position = position;
             let estimate = self.estimate(w, learned);
             place.need = estimate.need;
-            let behind = head_seen;
-            head_seen |= !estimate.measuring;
             place.reason = if estimate.measuring {
+                WaitReason::Measuring
+            } else {
+                WaitReason::Unspecified
+            };
+            place.session = w.session;
+            place.since = w.since;
+            place.label.clone_from(&w.label);
+            place.class = w.class;
+            place.stalled = w.stalled;
+            place.runtime_ms = estimate.demand.runtime_ms;
+        }
+        let wall = self.wall;
+        out.waiting.sort_unstable_by(|a, b| {
+            waiting_priority_cmp(
+                (a.class, a.since, a.runtime_ms, a.id),
+                (b.class, b.since, b.runtime_ms, b.id),
+                wall,
+            )
+        });
+        let mut head_seen = false;
+        for (index, place) in out.waiting.iter_mut().enumerate() {
+            place.position = index + 1;
+            let measuring = place.reason == WaitReason::Measuring;
+            let behind = head_seen;
+            head_seen |= !measuring;
+            place.reason = if measuring {
                 WaitReason::Measuring
             } else if behind {
                 WaitReason::Behind
@@ -857,11 +998,6 @@ impl Scheduler {
             } else {
                 WaitReason::Unspecified
             };
-            place.session = w.session;
-            place.since = w.since;
-            place.label.clone_from(&w.label);
-            place.class = w.class;
-            place.stalled = w.stalled;
         }
 
         refit(&mut out.running, self.running.len());
@@ -903,6 +1039,7 @@ impl Scheduler {
     ) {
         let now = s.time;
         self.sample_time = now;
+        self.wall = s.wall;
         let measured_memory = s.used();
         self.ram = s.ram;
         self.tight = s.tight;
@@ -944,7 +1081,7 @@ impl Scheduler {
             && !self.running.is_empty()
             && now - self.quiet_since >= PROBE_AFTER
             && self
-                .next_for_admission(learned)
+                .next_for_admission(s.wall, learned)
                 .is_some_and(|(_, estimate)| !self.fits_memory(estimate.need, self.reserved()))
         {
             if let Some(current) = self.learned_cap {
@@ -974,6 +1111,7 @@ impl Scheduler {
     ) {
         out.clear();
         self.now = now;
+        self.wall = wall;
         if self.cap.is_none()
             || self
                 .running
@@ -983,7 +1121,7 @@ impl Scheduler {
             return;
         }
         let mut reserved = self.reserved();
-        while let Some((head_at, estimate)) = self.next_for_admission(learned) {
+        while let Some((head_at, estimate)) = self.next_for_admission(wall, learned) {
             let head = &self.waiting[head_at];
             self.exclusive_turn = self
                 .exclusive_turn
@@ -1009,7 +1147,11 @@ impl Scheduler {
                 if self.running.is_empty() || exclusive.is_some() || head_fits {
                     (head_at, estimate, None)
                 } else {
-                    let can_delay_head = wall - head.since < HEAD_PRIORITY_WAIT_SECONDS;
+                    // Protect a critical-path head (longest learned runtime in its class)
+                    // with EASY backfill immediately; heads without a learned runtime allow
+                    // opportunistic backfills for the first HEAD_PRIORITY_WAIT_SECONDS.
+                    let can_delay_head = wall - head.since < HEAD_PRIORITY_WAIT_SECONDS
+                        && estimate.demand.runtime_ms.is_none();
                     let start = if self.tight || can_delay_head {
                         None
                     } else {
@@ -1019,8 +1161,8 @@ impl Scheduler {
                         .waiting
                         .iter()
                         .enumerate()
-                        .skip(head_at + 1)
-                        .find_map(|(at, job)| {
+                        .filter(|&(at, _)| at != head_at)
+                        .filter_map(|(at, job)| {
                             let candidate = self.estimate(job, learned);
                             if candidate.measuring
                                 || self.exclusive(candidate.need)
@@ -1047,8 +1189,16 @@ impl Scheduler {
                             } else {
                                 self.fits_spare(head.id, estimate.need, candidate)
                             };
-                            can_backfill.then_some((at, candidate, Some(head.id)))
+                            can_backfill.then_some((at, job, candidate))
                         })
+                        .min_by(|(_, a, ae), (_, b, be)| {
+                            waiting_priority_cmp(
+                                (a.class, a.since, ae.demand.runtime_ms, a.id),
+                                (b.class, b.since, be.demand.runtime_ms, b.id),
+                                wall,
+                            )
+                        })
+                        .map(|(at, _, candidate)| (at, candidate, Some(head.id)))
                     else {
                         break;
                     };
@@ -1098,6 +1248,8 @@ impl Scheduler {
             // Room for the baseline and a full window of one-second live samples.
             footprints: VecDeque::with_capacity(32),
             plateau_peak: None,
+            decayed_charge: None,
+            decay_ref: None,
         });
         let last = self.running.len() - 1;
         &mut self.running[last]
@@ -1947,7 +2099,7 @@ mod tests {
         let workers = ask_ci_at(&mut q, 3, "workers", wall0);
         let mut out = Vec::new();
         q.step(&reading(0.0), &learned, &mut out);
-        assert_eq!(out, [ordering, api_parallel, workers]);
+        assert_eq!(out, [api_parallel, workers, ordering]);
         assert_eq!(q.cap(), Some(96 * GIB * 60 / 100));
 
         // unit and api arrive in FIFO order; at t = 65 s, unit has waited > 60 s
@@ -2006,7 +2158,7 @@ mod tests {
         let workers = ask_ci_at(&mut q, 3, "workers", wall0);
         let mut out = Vec::new();
         q.step(&reading(0.0), &learned, &mut out);
-        assert_eq!(out, [ordering, api_parallel, workers]);
+        assert_eq!(out, [api_parallel, workers, ordering]);
 
         let unit = ask_ci_at(&mut q, 4, "unit", reading(1.0).wall);
         assert_eq!(step(&mut q, &reading(1.0), &learned), None);
@@ -2052,7 +2204,7 @@ mod tests {
                     "first" => (125, first_runtime_s),
                     // 0.96 + 37.1 + 12.5 + 1.0 = 51.56 GiB fits now,
                     // but 0.96 + 10.8 + 11.2 + 22.0 + 12.5 + 1.0 = 58.46 >= 57.6 GiB at start.
-                    "second" => (10, 225),
+                    "second" => (10, first_runtime_s),
                     _ => unreachable!(),
                 };
                 Demand {
@@ -2071,7 +2223,7 @@ mod tests {
             let workers = ask_ci_at(&mut q, 3, "workers", wall0);
             let mut out = Vec::new();
             q.step(&reading(0.0), &learned, &mut out);
-            assert_eq!(out, [ordering, api_parallel, workers]);
+            assert_eq!(out, [api_parallel, workers, ordering]);
 
             let unit = ask_ci_at(&mut q, 4, "unit", reading(1.0).wall);
             assert_eq!(step(&mut q, &reading(1.0), &learned), None);
@@ -3025,6 +3177,7 @@ mod tests {
         let idle = VmMemory {
             wired: 6 * GIB,
             internal: 42 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3053,6 +3206,7 @@ mod tests {
         let compressed = VmMemory {
             wired: 6 * GIB,
             internal: after_alloc.internal - 20 * GIB,
+            external: 18 * GIB,
             comp_occ: 20 * GIB,
             comp_uncomp: 40 * GIB,
             comp_swapped: 0,
@@ -3079,6 +3233,7 @@ mod tests {
         let idle = VmMemory {
             wired: 6 * GIB,
             internal: 40 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3117,6 +3272,7 @@ mod tests {
         let r2 = ceil(VmMemory {
             wired: 6 * GIB,
             internal: 40 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3127,6 +3283,7 @@ mod tests {
         let boot = ceil(VmMemory {
             wired: 6 * GIB,
             internal: 20 * GIB,
+            external: 18 * GIB,
             comp_occ: GIB / 2,
             comp_uncomp: 5 * GIB,
             comp_swapped: 0,
@@ -3140,6 +3297,7 @@ mod tests {
         let clamped_hi = ceil(VmMemory {
             wired: 6 * GIB,
             internal: 20 * GIB,
+            external: 18 * GIB,
             comp_occ: 5 * GIB,
             comp_uncomp: 50 * GIB,
             comp_swapped: 0,
@@ -3150,6 +3308,7 @@ mod tests {
         let clamped_lo = ceil(VmMemory {
             wired: 6 * GIB,
             internal: 20 * GIB,
+            external: 18 * GIB,
             comp_occ: 5 * GIB,
             comp_uncomp: 4 * GIB,
             comp_swapped: 0,
@@ -3163,6 +3322,7 @@ mod tests {
         let swapped = VmMemory {
             wired: 6 * GIB,
             internal: 20 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 10 * GIB,
             comp_swapped: 20 * GIB,
@@ -3183,6 +3343,7 @@ mod tests {
         let heavy_wired = ceil(VmMemory {
             wired: 80 * GIB,
             internal: 4 * GIB,
+            external: 4 * GIB,
             comp_occ: 2 * GIB,
             comp_uncomp: 4 * GIB,
             comp_swapped: 0,
@@ -3199,6 +3360,7 @@ mod tests {
         let base = VmMemory {
             wired: 6 * GIB,
             internal: 40 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3234,6 +3396,7 @@ mod tests {
         let tight_vm = VmMemory {
             wired: 6 * GIB,
             internal: 75 * GIB,
+            external: 18 * GIB,
             comp_occ: 20 * GIB,
             comp_uncomp: 40 * GIB,
             comp_swapped: 0,
@@ -3261,6 +3424,7 @@ mod tests {
         let vm = VmMemory {
             wired: 6 * GIB,
             internal: 40 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3285,6 +3449,7 @@ mod tests {
         let base = VmMemory {
             wired: 6 * GIB,
             internal: 15 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3305,6 +3470,7 @@ mod tests {
         let busy = VmMemory {
             wired: 6 * GIB,
             internal: 40 * GIB,
+            external: 18 * GIB,
             comp_occ: 10 * GIB,
             comp_uncomp: 20 * GIB,
             comp_swapped: 0,
@@ -3334,5 +3500,358 @@ mod tests {
             ),
             Some(second)
         );
+    }
+
+    #[test]
+    fn post_peak_decay_frees_dead_reservation_smoothly_and_keeps_brake_limit() {
+        let mut q = Scheduler::new();
+        let learned = |name: &str| match name {
+            "spike" => memory(Some(20 * GIB)),
+            "waiter" => memory(Some(24 * GIB)),
+            _ => unreachable!(),
+        };
+        let spike = ask(&mut q, 1, "spike");
+        assert_eq!(step(&mut q, &at(0.0, 75), &learned), Some(spike));
+        let start_need = q.running()[0].need;
+        assert_eq!(start_need, with_margin(20 * GIB));
+
+        // Ramp to 20 GiB by t = 10 s, then drop to 5 GiB for the rest of the run,
+        // keeping unattributed background memory steady at 25 GiB throughout.
+        let waiter = ask(&mut q, 2, "waiter");
+        let reading = |time: f64, bytes_gib: i32| at(time, 75 - bytes_gib);
+        for t in 1..=39_u32 {
+            let time = f64::from(t);
+            let bytes_gib = if t <= 10 { (t * 2) as i32 } else { 5 };
+            q.observe(spike, bytes_gib as u64 * GIB, time);
+            assert_eq!(
+                step(&mut q, &reading(time, bytes_gib), &learned),
+                None,
+                "before plateau at t={t}"
+            );
+        }
+        assert_eq!(q.used(), 25 * GIB);
+        assert_eq!(
+            q.reserved(),
+            with_margin(20 * GIB),
+            "full peak charge held until plateau completes"
+        );
+
+        // At t = 40 s (30 s after peak at t = 10 s, and 20+ s steady at 5 GiB), smooth decay
+        // begins and glides down toward 110% of 5 GiB = 5.5 GiB over DECAY_RAMP_SECONDS (15 s).
+        let mut waiter_started_at = None;
+        let mut prev_res = with_margin(20 * GIB);
+        for t in 40..=55_u32 {
+            let time = f64::from(t);
+            q.observe(spike, 5 * GIB, time);
+            if waiter_started_at.is_none()
+                && step(&mut q, &reading(time, 5), &learned) == Some(waiter)
+            {
+                waiter_started_at = Some(t);
+            } else if waiter_started_at.is_some() {
+                step(&mut q, &reading(time, 5), &learned);
+            }
+            let spike_res = q.running()[0].reservation(time);
+            assert!(
+                spike_res <= prev_res,
+                "reservation must decay monotonically at t={t}: {spike_res} > {prev_res}"
+            );
+            prev_res = spike_res;
+        }
+        // Smooth decay must not drop all 16.5 GiB in one tick, and must admit the waiter once
+        // enough dead reservation clears (25 background + spike_res + 26.4 waiter < 60 GiB).
+        let started = waiter_started_at.expect("waiter starts once dead peak decays");
+        assert!(started > 40 && started <= 55, "started at t={started}");
+        assert_eq!(
+            q.running()[0].reservation(55.0),
+            with_margin(5 * GIB),
+            "settles at 110% of recent 20 s max"
+        );
+        // The brake's victim-ranking limit remains the starting reservation throughout.
+        assert!(matches!(
+            q.running()[0].limit(),
+            ReservationLimit::Learned(limit) if limit == start_need
+        ));
+    }
+
+    #[test]
+    fn post_peak_decay_enforces_floor_ignores_brief_dips_and_snaps_back_on_regrowth() {
+        let mut q = Scheduler::new();
+        let learned = |_: &str| memory(Some(20 * GIB));
+        let job = ask(&mut q, 1, "multi-phase");
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(job));
+
+        // Phase 1: hold 20 GiB for 31 s to plateau at 20 GiB.
+        for t in 1..=31_u32 {
+            let time = f64::from(t);
+            q.observe(job, 20 * GIB, time);
+            step(&mut q, &calm(time), &learned);
+        }
+        assert_eq!(q.running()[0].reservation(31.0), with_margin(20 * GIB));
+
+        // Brief 10 s dip to 1 GiB then back to 20 GiB: recent 20 s max stays 20 GiB, no decay.
+        for t in 32..=41_u32 {
+            let time = f64::from(t);
+            q.observe(job, GIB, time);
+            step(&mut q, &calm(time), &learned);
+            assert_eq!(
+                q.running()[0].reservation(time),
+                with_margin(20 * GIB),
+                "brief dip at t={t} must not decay reservation"
+            );
+        }
+        q.observe(job, 20 * GIB, 42.0);
+        step(&mut q, &calm(42.0), &learned);
+
+        // Sustained drop to 1 GiB (below the 20% floor of 22 GiB = 4.4 GiB) for 40 s.
+        for t in 43..=82_u32 {
+            let time = f64::from(t);
+            q.observe(job, GIB, time);
+            step(&mut q, &calm(time), &learned);
+        }
+        let expected_floor = with_margin(20 * GIB) / DECAY_FLOOR_DIVISOR;
+        assert_eq!(
+            q.running()[0].reservation(82.0),
+            expected_floor,
+            "decay stops at the 20% peak floor"
+        );
+
+        // Slow creeping regrowth: +3% stays decayed, +6% (>5% over 1 GiB decay_ref) snaps back
+        // immediately to full reservation for at least COLD_PLATEAU_SECONDS (30 s).
+        q.observe(job, GIB + GIB / 30, 83.0);
+        step(&mut q, &calm(83.0), &learned);
+        assert_eq!(
+            q.running()[0].reservation(83.0),
+            expected_floor,
+            "small jitter <= 5% does not trigger snap-back"
+        );
+
+        q.observe(job, GIB + GIB / 15, 84.0);
+        step(&mut q, &calm(84.0), &learned);
+        assert_eq!(
+            q.running()[0].reservation(84.0),
+            with_margin(20 * GIB),
+            ">5% regrowth immediately snaps back to full peak/starting reservation"
+        );
+        // Cooldown holds full reservation for at least 30 s even if footprint drops back.
+        for t in 85..114_u32 {
+            let time = f64::from(t);
+            q.observe(job, GIB, time);
+            step(&mut q, &calm(time), &learned);
+            assert_eq!(
+                q.running()[0].reservation(time),
+                with_margin(20 * GIB),
+                "cooldown holds full reservation at t={t}"
+            );
+        }
+    }
+
+    #[test]
+    fn young_jobs_in_same_class_prefer_longest_learned_runtime_with_aging_bound() {
+        let learned = |name: &str| {
+            let (gib, seconds) = match name {
+                "incumbent" => (25, 100),
+                "short" => (10, 60),
+                "longest" => (10, 220),
+                "medium" => (10, 140),
+                "default-long" => (10, 600),
+                _ => unreachable!(),
+            };
+            Demand {
+                runtime_ms: Some(seconds * 1000),
+                ..memory(Some(gib * GIB))
+            }
+        };
+        let mut q = Scheduler::new();
+        let wall0 = calm(0.0).wall;
+        let incumbent = ask_ci_at(&mut q, 1, "incumbent", wall0);
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(incumbent));
+
+        // Burst arrives while cap only leaves room for 1 more job (20 bg + 27.5 incumbent + 11 = 58.5 < 60).
+        let default_long = ask_at(&mut q, 2, "default-long", wall0 + 1.0);
+        let short = ask_ci_at(&mut q, 3, "short", wall0 + 2.0);
+        let medium = ask_ci_at(&mut q, 4, "medium", wall0 + 3.0);
+        let longest = ask_ci_at(&mut q, 5, "longest", wall0 + 4.0);
+
+        // Snapshot before admission shows CI jobs in LPT order ahead of Default.
+        let mut view = Snapshot::default();
+        q.snapshot(&learned, &mut view);
+        // Before updating wall to wall0 + 4, wait times are negative/young -> LPT order.
+        assert_eq!(
+            view.waiting.iter().map(|w| w.id).collect::<Vec<_>>(),
+            [longest, medium, short, default_long]
+        );
+        assert_eq!(
+            view.waiting.iter().map(|w| w.position).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+
+        // At t = 5, one slot is open -> longest CI job (220 s) starts first!
+        assert_eq!(step(&mut q, &calm(5.0), &learned), Some(longest));
+
+        // Hold remaining jobs until `short` ages past 60 s (wall0 + 62 s), while a fresh
+        // 300 s CI job arrives late: aging puts `short` ahead of both `medium` (still 59 s)
+        // and any fresh young job so short jobs cannot starve.
+        let fresh_huge_rt = ask_ci_at(&mut q, 6, "longest", wall0 + 61.0);
+        q.release(longest);
+        // At t = 62.0: short waited 60 s (aged), medium waited 59 s (young), fresh waited 1 s.
+        assert_eq!(
+            step(&mut q, &calm(62.0), &learned),
+            Some(short),
+            "aged short job regains FIFO priority over younger longer-runtime jobs"
+        );
+        // Next slot at t = 63.0: medium is now aged (60 s), beating fresh_huge_rt (2 s).
+        q.release(short);
+        assert_eq!(
+            step(&mut q, &calm(63.0), &learned),
+            Some(medium),
+            "aged medium beats younger longer job"
+        );
+        q.release(medium);
+        assert_eq!(
+            step(&mut q, &calm(64.0), &learned),
+            Some(fresh_huge_rt),
+            "CI still precedes Default"
+        );
+        q.release(fresh_huge_rt);
+        assert_eq!(step(&mut q, &calm(65.0), &learned), Some(default_long));
+    }
+
+    #[test]
+    fn critical_path_head_is_protected_from_delaying_backfill_during_first_minute() {
+        // Running: blocker (10 GiB, 50 s) + steady (20 GiB, 250 s) = 33 GiB + 17 GiB bg = 50 GiB.
+        // Cap = 60 GiB -> 10 GiB free now.
+        // Waiting (both arrived at t = 5 s, young):
+        // - critical: 11 GiB (12.1 GiB reserved), 220 s -> LPT head, misses by 2.1 GiB.
+        // - jumper:   9 GiB (9.9 GiB reserved), 120 s -> fits now (9.9 < 10), would neither finish
+        //   before blocker ends at t = 50 nor fit alongside critical when blocker ends
+        //   (17 + 22 + 12.1 + 9.9 = 61 GiB >= 60 GiB).
+        let learned = |name: &str| {
+            let (gib, seconds) = match name {
+                "blocker" => (10, 50),
+                "steady" => (20, 250),
+                "critical" => (11, 220),
+                "jumper" => (9, 120),
+                "quick" => (8, 30),
+                _ => unreachable!(),
+            };
+            Demand {
+                runtime_ms: Some(seconds * 1000),
+                ..memory(Some(gib * GIB))
+            }
+        };
+        let mut q = Scheduler::new();
+        let wall0 = at(0.0, 83).wall; // 17 GiB background
+        let blocker = ask_ci_at(&mut q, 1, "blocker", wall0);
+        let steady = ask_ci_at(&mut q, 2, "steady", wall0);
+        let mut out = Vec::new();
+        q.step(&at(0.0, 83), &learned, &mut out);
+        assert_eq!(out, [steady, blocker]);
+
+        // Both arrive at t = 5 s (young, < 60 s wait). 17 + 33 = 50 GiB used+reserved -> 10 GiB free.
+        let jumper = ask_ci_at(&mut q, 3, "jumper", wall0 + 5.0);
+        let critical = ask_ci_at(&mut q, 4, "critical", wall0 + 5.0);
+        // jumper (9.9 GiB) fits now, but at t = 50 s (blocker ends): 17 + 22 + 12.1 + 9.9 = 61 GiB >= 60.
+        // Without protection, young head would let jumper jump ahead and delay critical past t = 50.
+        assert_eq!(
+            step(&mut q, &at(5.0, 83), &learned),
+            None,
+            "jumper must not delay the young critical-path head"
+        );
+        let mut view = Snapshot::default();
+        q.snapshot(&learned, &mut view);
+        assert_eq!(view.waiting[0].id, critical);
+        assert_eq!(view.waiting[1].id, jumper);
+
+        // A genuinely short job (`quick`, 30 s, backfill_end = 6 + 30 + 7.5 = 43.5 <= 50) CAN
+        // still backfill safely without delaying `critical`.
+        let quick = ask_ci_at(&mut q, 5, "quick", wall0 + 5.0);
+        assert_eq!(
+            step(&mut q, &at(6.0, 83), &learned),
+            Some(quick),
+            "short backfill finishing before blocker ends still runs"
+        );
+        q.release(quick);
+
+        // When blocker finishes at t = 50 (both waiters waited 45 s < 60 s), critical starts first.
+        q.release(blocker);
+        assert_eq!(step(&mut q, &at(50.0, 83), &learned), Some(critical));
+    }
+
+    #[test]
+    fn post_peak_decay_requires_minimum_samples_in_window() {
+        let mut q = Scheduler::new();
+        let learned = |_: &str| memory(Some(20 * GIB));
+        let job = ask(&mut q, 1, "sparse");
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(job));
+
+        // 16 samples between t = 10 s and t = 17.5 s (0.5 s apart) at 20 GiB plus 6 sparse
+        // 4 s samples at 5 GiB through t = 40 s give 22 samples over 30 s (satisfying the
+        // 20-sample plateau) while leaving only 6 samples (< DECAY_WINDOW_SAMPLES = 15) in
+        // the trailing 20 s decay window.
+        for half in 20..=35_u32 {
+            let time = f64::from(half) * 0.5;
+            q.observe(job, 20 * GIB, time);
+            step(&mut q, &calm(time), &learned);
+        }
+        for time in [20.0, 24.0, 28.0, 32.0, 36.0, 40.0] {
+            q.observe(job, 5 * GIB, time);
+            step(&mut q, &calm(time), &learned);
+        }
+        assert!(q.running()[0].has_plateaued());
+        assert_eq!(
+            q.running()[0].reservation(40.0),
+            with_margin(20 * GIB),
+            "sparse readings inside the 20 s window must not trigger decay"
+        );
+    }
+
+    #[test]
+    fn fits_spare_budgets_a_decayed_incumbent_that_can_coexist_with_head() {
+        // Background = 20 GiB, cap = 60 GiB (40 GiB room).
+        // decayed: peaked at 20 GiB (22 GiB peak charge), decayed to 5.5 GiB.
+        // blocker: 20 GiB (22 GiB charge), no learned runtime -> earliest_start is None.
+        // head:    25 GiB (27.5 GiB charge) -> 20 + 27.5 + 22 = 69.5 >= 60 (cannot coexist with
+        //          decayed at peak), BUT 20 + 27.5 + 5.5 = 53 < 60 (CAN coexist with decayed now!).
+        // small:   8 GiB (8.8 GiB charge) -> fits now (20 + 5.5 + 22 + 8.8 = 56.3 < 60),
+        //          but would block head alongside decayed once blocker exits
+        //          (20 + 27.5 + 5.5 + 8.8 = 61.8 >= 60).
+        let learned = |name: &str| match name {
+            "decayed" | "blocker" => memory(Some(20 * GIB)),
+            "head" => memory(Some(25 * GIB)),
+            "small" => memory(Some(8 * GIB)),
+            _ => unreachable!(),
+        };
+        let mut q = Scheduler::new();
+        let decayed = ask(&mut q, 1, "decayed");
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(decayed));
+
+        // Drive `decayed` through peak, plateau, and full 15 s decay down to 5.5 GiB.
+        let reading = |time: f64, bytes_gib: i32| at(time, 80 - bytes_gib);
+        for t in 1..=55_u32 {
+            let time = f64::from(t);
+            let bytes_gib = if t <= 10 { (t * 2) as i32 } else { 5 };
+            q.observe(decayed, bytes_gib as u64 * GIB, time);
+            step(&mut q, &reading(time, bytes_gib), &learned);
+        }
+        assert_eq!(q.running()[0].reservation(55.0), with_margin(5 * GIB));
+
+        // Start `blocker` alongside `decayed`, then queue `head` (aged) and `small`.
+        let blocker = ask(&mut q, 2, "blocker");
+        q.observe(decayed, 5 * GIB, 56.0);
+        assert_eq!(step(&mut q, &reading(56.0, 5), &learned), Some(blocker));
+
+        let head = ask(&mut q, 3, "head");
+        let _small = ask(&mut q, 4, "small");
+        assert!(q.fits_memory(with_margin(8 * GIB), q.reserved()));
+        q.observe(decayed, 5 * GIB, 57.0);
+        q.observe(blocker, 20 * GIB, 57.0);
+        assert_eq!(
+            step(&mut q, &at(57.0, 55), &learned),
+            None,
+            "small must not backfill when it would block head from running beside decayed"
+        );
+        q.release(blocker);
+        q.observe(decayed, 5 * GIB, 58.0);
+        assert_eq!(step(&mut q, &reading(58.0, 5), &learned), Some(head));
     }
 }
