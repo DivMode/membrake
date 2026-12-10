@@ -625,8 +625,11 @@ A run can only raise an existing memory estimate if it timed out, failed, was
 interrupted, or lacks an explicit clean completion. It leaves the sample window
 intact, and its higher peak ages out after five subsequent successful memory
 samples. The client reports its child's maximum RSS and elapsed time in `DONE`,
-using `wait4`. Up to 1000 profiles live in `sizes.tsv`; files written when
-profiles also held CPU peaks still load, and those columns are ignored.
+using `wait4`. A run of at least three seconds that was sampled learns its
+footprint peak alone, because RSS also counts reclaimable and clean pages; a
+shorter or unsampled run learns the larger of its footprint peak and that RSS.
+Up to 1000 profiles live in `sizes.tsv`; files written when profiles also held
+CPU peaks still load, and those columns are ignored.
 
 Each footprint sample sums the admitted command's own process group and live
 descendants in other groups. A group that is the root of another running

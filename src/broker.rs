@@ -62,6 +62,9 @@ const CAP_FILE: &str = "cap.tsv";
 const CAP_MAX_AGE_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
 /// The learned cap can move every tick under sustained pressure; save the latest at most this often.
 const CAP_SAVE_SECONDS: f64 = 60.0;
+/// A run this long has normally been sampled at least twice at 1 Hz, so its footprint peak
+/// is learned without the client's `ru_maxrss`; a shorter run also counts that RSS.
+const SAMPLED_RUN_MS: u64 = 3_000;
 /// What the queue is doing, in the state directory, rewritten when it changes.
 pub const QUEUE_FILE: &str = "queue.tsv";
 /// Request a larger backlog for simultaneous launches. XNU caps it at its own limit.
@@ -152,7 +155,16 @@ impl Core {
         let released = self.sched.release(id)?;
         let table = match &released {
             Released::Running(r) => {
-                let peak = r.peak.max(completion.map_or(0, |stats| stats.peak_bytes));
+                // The sampled process-group footprint is the learned peak once the sampler
+                // has covered the run. `ru_maxrss` counts reclaimable and clean pages, so it only
+                // stands in for runs too short or too unsampled to trust the footprint.
+                let rss = completion.map_or(0, |stats| stats.peak_bytes);
+                let covered = completion.is_some_and(|stats| stats.elapsed_ms >= SAMPLED_RUN_MS);
+                let peak = if r.peak > 0 && covered {
+                    r.peak
+                } else {
+                    r.peak.max(rss)
+                };
                 let complete = exit == Some(0) && completion.is_some_and(|stats| stats.completed);
                 let changed = if complete {
                     let runtime = completion.map(|stats| stats.elapsed_ms);
@@ -2517,6 +2529,101 @@ mod tests {
             assert_eq!(core.sizes.get(&sibling), Some(32768));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_learns_the_sampled_footprint_and_counts_rss_only_for_uncovered_runs() {
+        let core = test_core();
+        let mut core = lock(&core);
+        let sample = Sample {
+            time: 1.0,
+            wall: signals::wall(),
+            ram: 96 << 30,
+            level: 80,
+            occupancy: 0.0,
+            tight: false,
+            frozen: false,
+        };
+        let admit = |core: &mut Core, signature: &str| {
+            let id = core.sched.enqueue(
+                1,
+                signature.into(),
+                signature.into(),
+                RequestClass::Default,
+                sample.wall,
+            );
+            let sizes = Arc::clone(&core.sizes);
+            core.sched
+                .step(&sample, &|sig| sizes.demand(sig), &mut Vec::new());
+            id
+        };
+        let completion = |elapsed_ms, peak_bytes, completed| {
+            Some(Completion {
+                elapsed_ms,
+                peak_bytes,
+                completed,
+            })
+        };
+        let covered = SAMPLED_RUN_MS * 3;
+        let short = SAMPLED_RUN_MS / 2;
+
+        // A covered run learns its sampled footprint, not a larger RSS.
+        let sampled_peak = 3 << 30;
+        let larger_rss = 5 << 30;
+        let id = admit(&mut core, "bundle");
+        core.sched.observe(id, sampled_peak, 2.0);
+        let (_, table) = core
+            .release(id, Some(0), completion(covered, larger_rss, true))
+            .unwrap();
+        assert!(table.is_some());
+        assert_eq!(core.sizes.get("bundle"), Some(sampled_peak));
+
+        // A covered failed run raises to a higher footprint without inflating to RSS, and a
+        // lower footprint raises nothing.
+        let raised_footprint = 4 << 30;
+        let id = admit(&mut core, "bundle");
+        core.sched.observe(id, raised_footprint, 3.0);
+        let (_, table) = core
+            .release(id, Some(1), completion(covered, larger_rss, false))
+            .unwrap();
+        assert!(table.is_some());
+        assert_eq!(core.sizes.get("bundle"), Some(raised_footprint));
+
+        let id = admit(&mut core, "bundle");
+        core.sched.observe(id, 2 << 30, 4.0);
+        let (_, table) = core
+            .release(id, Some(1), completion(covered, larger_rss, false))
+            .unwrap();
+        assert!(table.is_none());
+        assert_eq!(core.sizes.get("bundle"), Some(raised_footprint));
+
+        // A short run sampled before its spike keeps the larger RSS.
+        let early_sample = 64 << 20;
+        let spike_rss = 1 << 30;
+        let id = admit(&mut core, "spiky");
+        core.sched.observe(id, early_sample, 2.0);
+        let (_, table) = core
+            .release(id, Some(0), completion(short, spike_rss, true))
+            .unwrap();
+        assert!(table.is_some());
+        assert_eq!(core.sizes.get("spiky"), Some(spike_rss));
+
+        // An unsampled run learns the RSS, whether it completed or failed.
+        let fallback_rss = 64 << 20;
+        let id = admit(&mut core, "quick");
+        let (_, table) = core
+            .release(id, Some(0), completion(covered, fallback_rss, true))
+            .unwrap();
+        assert!(table.is_some());
+        assert_eq!(core.sizes.get("quick"), Some(fallback_rss));
+
+        let higher_rss = 128 << 20;
+        let id = admit(&mut core, "quick");
+        let (_, table) = core
+            .release(id, Some(1), completion(short, higher_rss, false))
+            .unwrap();
+        assert!(table.is_some());
+        assert_eq!(core.sizes.get("quick"), Some(higher_rss));
     }
 
     /// The group of a command the client started is accepted, once. A group that is not a
