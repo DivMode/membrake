@@ -366,8 +366,10 @@ or killed, and is continued if it was frozen.
   cannot resolve holds the queue for 300 s in total and remains recorded for
   subsequent retries.
 - Samples and events are recorded (a stalled disk drops what does not fit, and
-  the log says how many), and `membrake replay` runs a recording back through
-  the policy, which is how the policy is tested.
+  the log says how many), including the six `host_statistics64` VM counter
+  columns (`wired`, `internal`, `external`, `comp_occ`, `comp_uncomp`,
+  `comp_swapped`) in `samples.tsv`, and `membrake replay` runs a recording
+  back through the policy, which is how the policy is tested.
 
 ## Compared with
 
@@ -555,9 +557,15 @@ conditions:
   and 110% of its largest observed footprint. After its peak plateaus,
   admission counts 110% of that footprint while the latest reading includes
   the job. A plateau requires at least 20 samples spanning 30 s or more with
-  at most 5% growth in the observed peak. If the plateaued peak grows by more
-  than 5% within the window or since the discount began, admission restores
-  the full reservation for at least 30 s. Cold siblings still use the rolling
+  at most 5% growth in the observed peak. Once plateaued, if the job's
+  rolling 20 s maximum footprint (at least 15 samples) drops more than 5%
+  below its peak, its admission reservation decays smoothly over 15 s toward
+  110% of that recent maximum, floored at 20% of the peak reservation. The
+  brake's victim-ranking limit remains the starting reservation. If the
+  plateaued peak grows by more than 5% within the window or since the
+  discount began, or a decayed job's footprint regrows by more than 5% above
+  its lowest decayed baseline, admission immediately restores the full
+  reservation for at least 30 s. Cold siblings still use the rolling
   sample window.
   An unmeasured command reserves the greater of 4 GiB and one eighth of the
   smaller of the cap and 60% of RAM. For a signature without a profile, siblings wait until the first run
@@ -574,14 +582,19 @@ conditions:
   default counts as cold.
 
 Use `membrake exec --class ci -- <command>` for CI jobs. Waiting CI jobs go
-ahead of other waiting jobs, in arrival order within each class. The class
-changes queue order only. The memory cap and the admission rules below apply
-equally to both classes, so another job can still backfill around a CI head.
+ahead of other waiting jobs. Within each class, requests that have waited
+less than 60 s prefer the longest learned runtime first (LPT) to minimise
+batch makespan, breaking ties by arrival time; once a request has waited
+60 s it moves ahead of younger requests in strict FIFO order so shorter jobs
+cannot starve. The class changes queue order only. The memory cap and the
+admission rules below apply equally to both classes, so another job can still
+backfill around a CI head.
 
 Requests waiting for the first run's measurement yield their turn. In calm
-memory, if the head is waiting to fit and has waited less than 60 s,
-requests behind it that fit can start in queue order. At 60 s the head
-gets priority. EASY backfilling lets a request behind it start if it fits now and
+memory, if a head without a learned runtime is waiting to fit and has waited
+less than 60 s, requests behind it that fit can start in queue order. A head
+with a learned runtime, or any head that has waited 60 s, gets EASY backfill
+protection: a request behind it can start only if it fits now and
 either its learned runtime, plus a margin of 25% or 250 ms (whichever is greater),
 puts its predicted completion before or at the head's earliest estimated start, or
 it has a learned peak and still fits under the cap alongside the head and the
@@ -592,8 +605,9 @@ memory measured now; if background use rises before the head's start, the head
 waits for the next completion.
 If no credible completion gives the head a start time, a backfill must fit the
 current memory reservations and leave room for the head. When deciding which running
-jobs could share that room with the head, the scheduler uses 110% of each
-job's measured peak. It budgets the current charge for each of those jobs.
+jobs could share that room with the head, the scheduler uses the smaller of
+110% of each job's measured peak and its current reservation. It budgets the
+current charge for each of those jobs.
 
 A head whose memory need meets or exceeds the current cap holds an exclusive
 turn. It can start on its own when the queue's running list is empty and memory

@@ -13,7 +13,7 @@
 use crate::engine::{Action, Engine, Policy, Step};
 use crate::jobs::{Job, one_line};
 use crate::queue::{Reservation, ReservationLimit};
-use crate::signals::{self, Pressure, Signals};
+use crate::signals::{self, Pressure, Signals, VmMemory};
 use crate::spool::Spool;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -48,8 +48,11 @@ const SAMPLE_QUEUE: usize = 256;
 /// table was not scanned; `-` means it was scanned and nothing qualified. Otherwise entries
 /// `pgid:leader_pid:start_us:uid:bytes:procs:flags:command` joined by `;`, with flags among
 /// `p` (preferred), `P` (protected user), `s` (stopped) or `-`.
-/// The final column records the admitted group identities and limits used to rank victims.
-pub const HEADER: &str = "time\tuptime\tsegments\tpages\tswap_used\theadroom\tram\tlevel\tpressure\toccupancy\teta_s\ttight\tjobs\treservations\n";
+/// `reservations` records the admitted group identities and limits used to rank victims.
+/// The six trailing VM columns (`wired`, `internal`, `external`, `comp_occ`, `comp_uncomp`,
+/// `comp_swapped`) record `host_statistics64` counters when available (empty otherwise) so
+/// offline replay and queue calibration can run on the VM basis.
+pub const HEADER: &str = "time\tuptime\tsegments\tpages\tswap_used\theadroom\tram\tlevel\tpressure\toccupancy\teta_s\ttight\tjobs\treservations\twired\tinternal\texternal\tcomp_occ\tcomp_uncomp\tcomp_swapped\n";
 
 /// An append-only file that moves itself to `<name>.1` when the next write would pass the
 /// cap. It opens lazily and re-opens after any failure, so a full disk or a missing
@@ -552,6 +555,16 @@ fn format_row_with_admissions(
             ReservationLimit::Cold(need) => write!(line, "{}:{}:c{need}", r.pgid, r.start_us),
         };
     }
+    match s.vm {
+        Some(vm) => {
+            let _ = write!(
+                line,
+                "\t{}\t{}\t{}\t{}\t{}\t{}",
+                vm.wired, vm.internal, vm.external, vm.comp_occ, vm.comp_uncomp, vm.comp_swapped,
+            );
+        }
+        None => line.push_str("\t\t\t\t\t\t"),
+    }
     line.push('\n');
 }
 
@@ -669,9 +682,9 @@ fn parse_reservation(entry: &str) -> Option<Reservation> {
 
 pub fn parse_row(line: &str) -> Result<Row, String> {
     let f: Vec<&str> = line.split('\t').collect();
-    if !matches!(f.len(), 13..=16) {
+    if !matches!(f.len(), 13..=16 | 20) {
         return Err(format!(
-            "expected 13 to 16 tab-separated columns, found {}",
+            "expected 13 to 16 or 20 tab-separated columns, found {}",
             f.len()
         ));
     }
@@ -692,6 +705,18 @@ pub fn parse_row(line: &str) -> Result<Row, String> {
                 .collect::<Result<_, _>>()?,
         ),
     };
+    let vm = if f.len() == 20 && !f[14..20].iter().all(|col| col.is_empty()) {
+        Some(VmMemory {
+            wired: int(14)?,
+            internal: int(15)?,
+            external: int(16)?,
+            comp_occ: int(17)?,
+            comp_uncomp: int(18)?,
+            comp_swapped: int(19)?,
+        })
+    } else {
+        None
+    };
     Ok(Row {
         signals: Signals {
             wall: num(0)?,
@@ -703,11 +728,11 @@ pub fn parse_row(line: &str) -> Result<Row, String> {
             ram: int(6)?,
             level: i32::try_from(int(7)?).map_err(|_| "level out of range".to_string())?,
             pressure: Pressure::from_raw(int(8)?),
-            vm: None,
+            vm,
         },
         jobs,
         reservations: match f.len() {
-            14 => f.get(13),
+            14 | 20 => f.get(13),
             16 => f.get(15),
             _ => None,
         }
@@ -1411,5 +1436,55 @@ mod tests {
             "0123456789012345678901234\n"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "next line\n");
+    }
+
+    #[test]
+    fn vm_counters_round_trip_and_legacy_fourteen_column_rows_still_parse() {
+        let vm = VmMemory {
+            wired: 6 << 30,
+            internal: 42 << 30,
+            external: 18 << 30,
+            comp_occ: 10 << 30,
+            comp_uncomp: 20 << 30,
+            comp_swapped: 2 << 30,
+        };
+        let mut s = signals(0, 0.25, 72);
+        s.vm = Some(vm);
+        let reservations = [Reservation {
+            pgid: 42,
+            start_us: 9_000,
+            limit: ReservationLimit::Learned(8 << 30),
+        }];
+        let step = Engine::new(Policy::default()).step(&s, Vec::new);
+        let mut line = String::new();
+        format_row_with_admissions(&mut line, &s, &step, None, &reservations);
+
+        let parsed = parse_row(line.trim_end()).unwrap();
+        assert_eq!(parsed.signals, s);
+        assert_eq!(parsed.signals.vm, Some(vm));
+        assert_eq!(parsed.reservations.len(), 1);
+        assert_eq!(parsed.reservations[0].pgid, 42);
+
+        // A scripted row preserves the recorded VM counters too.
+        let ScriptedRow::Signals(scripted) = parse_scripted(line.trim_end()).unwrap() else {
+            panic!("expected scripted signals");
+        };
+        assert_eq!(scripted.vm, Some(vm));
+
+        // Legacy 14-column rows without VM counters continue to parse with `vm: None`.
+        let legacy_14: String = line
+            .trim_end()
+            .split('\t')
+            .take(14)
+            .collect::<Vec<_>>()
+            .join("\t");
+        let parsed_legacy = parse_row(&legacy_14).unwrap();
+        assert_eq!(parsed_legacy.signals.vm, None);
+        assert_eq!(parsed_legacy.reservations.len(), 1);
+        assert_eq!(parsed_legacy.reservations[0].pgid, 42);
+
+        // Partial VM columns are rejected as malformed rather than silently dropped.
+        let partial = format!("{legacy_14}\t100\t200\t\t\t\t");
+        assert!(parse_row(&partial).is_err());
     }
 }
