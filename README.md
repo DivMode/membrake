@@ -69,17 +69,17 @@ it really uses, every second, and works with that.
 ```mermaid
 flowchart TD
     J["A job asks to start"] --> O{"Has this exact job<br/>run before?"}
-    O -- yes --> L["Estimate = its own<br/>biggest recent peak + 25%"]
+    O -- yes --> L["Estimate = its own<br/>biggest recent peak + 10%"]
     O -- no --> S{"Has the same command run<br/>in the same repository?"}
     S -- yes --> M["Estimate = that history,<br/>but never above the default"]
     S -- no --> N["Estimate = the default<br/>(about 7 GB on a 96 GB Mac)"]
 ```
 
 - **A job membrake has seen before** gets its own biggest peak from its last
-  five runs, plus a 25% margin.
+  five runs, plus a 10% margin.
 - **A brand-new job** gets the default: the larger of 4 GB and one eighth of
-  the start line (below). On a 96 GB Mac that is about 7 GB. After its first
-  run, membrake knows its real size.
+  60% of RAM (or of the current cap, if lower). On a 96 GB Mac that is about
+  7 GB. After its first run, membrake knows its real size.
 - **A new job name for a familiar command** (coding agents invent a new label
   for nearly every run) can borrow the history of the same command in the same
   repository, but only to *lower* its estimate below the default, never to
@@ -112,9 +112,14 @@ two days of once-a-second samples:
 | 36% | 20% of seconds |
 | 35% | 75% of seconds, at 245 MB/s |
 
-So the start line sits at 60% of RAM in use (40% available), just before swapping
-begins. Starting everything at once with no line at all is how the Mac in [Why](#why)
-ended up swapping 75 GB and needing a restart.
+So the physical start line sits at 60% of RAM in wired and compressed memory
+(40% available), just before swapping begins. Because macOS compresses idle
+anonymous pages before swapping, the queue translates that physical budget into
+the logical anonymous memory that fits inside it (using live wired memory,
+XNU's protected file-cache share and the compressor's live in-RAM ratio). If a
+workload still reaches tight memory, the learned cap steps down and the brake
+acts as the backstop. Starting everything at once with no line at all is how
+the Mac in [Why](#why) ended up swapping 75 GB and needing a restart.
 
 ```mermaid
 flowchart LR
@@ -206,7 +211,7 @@ stateDiagram-v2
 ```
 
 1. **Freeze.** With tight memory, two readings at 60% compressor occupancy or
-   swap headroom below RAM can freeze an eligible runaway. At this tier the
+   swap headroom below 16 GB (or RAM on smaller Macs) can freeze an eligible runaway. At this tier the
    brake ranks only groups it can still freeze. If there is no eligible runaway
    and the brake holds none and has resumed none for being overdue (step 2), it
    logs once. At 85%
@@ -259,6 +264,7 @@ newest first. The samples log records these limits for replay.
 | Swap headroom | `statfs` on the swap volume, `vm.swapusage` | Freeze and kill thresholds |
 | Free memory | `kern.memorystatus_level` | Gates compressor and swap thresholds |
 | Pressure level | `kern.memorystatus_vm_pressure_level` | Sustained critical pressure can trigger a kill |
+| Anonymous & wired memory | `host_statistics64` (`HOST_VM_INFO64`) | Queue background accounting and compression-aware cap |
 
 ### What it never touches
 
@@ -540,24 +546,29 @@ conditions:
   holds admission for up to 300 s while the brake continues trying to resume it.
 - `background + reserved + need < cap`. Background is the last 5 s of
   measured memory in use, less the admitted footprints measured with each
-  reading. Each running job initially holds the greater of its starting need
-  and 125% of its largest observed footprint. After its peak plateaus,
-  admission counts 125% of that footprint while the latest reading includes
+  reading. When `host_statistics64` VM counters are available, measured memory
+  in use is total logical anonymous memory (`internal` non-purgeable pages plus
+  uncompressed pages held in the compressor and swap), on the same uncompressed
+  anonymous basis as `ri_phys_footprint` so admitted allocations do not distort
+  the background estimate; otherwise it falls back to `kern.memorystatus_level`.
+  Each running job initially holds the greater of its starting need
+  and 110% of its largest observed footprint. After its peak plateaus,
+  admission counts 110% of that footprint while the latest reading includes
   the job. A plateau requires at least 20 samples spanning 30 s or more with
   at most 5% growth in the observed peak. If the plateaued peak grows by more
   than 5% within the window or since the discount began, admission restores
   the full reservation for at least 30 s. Cold siblings still use the rolling
   sample window.
   An unmeasured command reserves the greater of 4 GiB and one eighth of the
-  cap. For a signature without a profile, siblings wait until the first run
+  smaller of the cap and 60% of RAM. For a signature without a profile, siblings wait until the first run
   records usage or a running sibling's observed peak plateaus. After a
   plateau, each new sibling reserves the greater of the cold default and
-  125% of the largest peak observed among its running siblings.
+  110% of the largest peak observed among its running siblings.
   Other signatures can start or backfill when they fit. If the first command
   fails or its client disappears, the next sibling can take its turn. Learned
-  commands start with 125% of their recent peak reserved. A labeled command
+  commands start with 110% of their recent peak reserved. A labeled command
   without its own profile that borrows another one (see below) reserves the
-  smaller of 125% of the borrowed peak and the cold default: the borrowed peak
+  smaller of 110% of the borrowed peak and the cold default: the borrowed peak
   may come from a larger run of the same signature, such as a full suite
   where this label runs one test file. A borrowed reservation at the cold
   default counts as cold.
@@ -581,29 +592,39 @@ memory measured now; if background use rises before the head's start, the head
 waits for the next completion.
 If no credible completion gives the head a start time, a backfill must fit the
 current memory reservations and leave room for the head. When deciding which running
-jobs could share that room with the head, the scheduler uses 125% of each
+jobs could share that room with the head, the scheduler uses 110% of each
 job's measured peak. It budgets the current charge for each of those jobs.
 
 A head whose memory need meets or exceeds the current cap holds an exclusive
 turn. It can start on its own when the queue's running list is empty and memory
 pressure permits a start. It can start beside running jobs when a fresh, calm
 reading shows that background memory plus their reservations plus its own need
-stays below the engine's tight line, the same ceiling as cap probes. After
+stays below the cap ceiling, the same ceiling as cap probes. After
 holding the turn for ten minutes it can also start on a fresh, calm reading
-if the running jobs' reservations plus its own need stay below that line.
+if the running jobs' reservations plus its own need stay below the engine's tight
+line (without compression credit, and capped by uncompressed room when wired memory
+is high).
 The brake still monitors measured pressure. Requests behind the head wait
 until the exclusive job finishes.
 
-The default cap is the engine's tight line (60% of RAM in use with the default
-policy). The daemon saves the learned cap, its timestamp and the RAM size in
-`cap.tsv`. On restart it restores a cap learned within the past seven days
-on the same RAM size and within the tight-line ceiling.
-After a quiet minute with a request blocked only by the cap, the cap rises by
-5% of RAM up to the tight line, even if compressor occupancy is still above the
+The default cap is the ceiling derived from the engine's tight line (`100 -
+tight_level` percent of RAM, 60% with the default policy). When VM counters are
+available, that ceiling is expressed in logical anonymous bytes: uncompressed
+room above `max(tight_line, wired)` after reserving XNU's `10/27` (~37%)
+protected file-cache share of available memory, plus the compressor budget
+(`tight_line - wired`, floored at zero) scaled by the live in-RAM compression
+ratio (excluding swapped pages, clamped to 1.0x–2.0x, or 1.5x when less than
+1 GiB is compressed). Without VM counters, the ceiling is the tight line itself
+(60% of RAM). The daemon saves a lowered learned cap, its timestamp, the RAM
+size and (for VM-based caps) the `vm` basis in `cap.tsv`, and removes `cap.tsv`
+once probing climbs back to the ceiling. On restart it restores a cap learned
+within the past seven days on the same RAM size, basis and ceiling.
+After a quiet minute with a request blocked only by the cap, a lowered cap rises by
+5% of RAM up to the ceiling, even if compressor occupancy is still above the
 freeze threshold (60%). Freeze-tier compressor pressure requires both tight
 memory and occupancy at or above that threshold. When memory is tight, including
 under freeze-tier pressure, the cap returns to the last 15 s average of counted
-memory in use, bounded by the tight line. A session, used for display, is the
+memory in use, bounded by the ceiling. A session, used for display, is the
 nearest agent ancestor of the client or its parent process.
 
 The daemon learns a command profile for unlabeled jobs and a separate profile

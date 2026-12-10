@@ -28,6 +28,8 @@ pub struct Policy {
     pub tight_level: i32,
 
     pub freeze_occupancy: f64,
+    /// Freeze when memory is tight and swap headroom falls below this (capped at RAM).
+    pub freeze_headroom: u64,
     pub freeze_strikes: f64,
 
     /// Resume after this many calm samples without sustained freeze pressure.
@@ -50,6 +52,7 @@ impl Default for Policy {
             stall_gap: 5.0,
             tight_level: 40,
             freeze_occupancy: 0.60,
+            freeze_headroom: 16 * GIB,
             freeze_strikes: 2.0,
             resume_samples: 5,
             kill_occupancy_now: 0.92,
@@ -209,7 +212,7 @@ impl Arm {
     fn tripped(self, v: &View, p: &Policy) -> bool {
         match self {
             Arm::FreezeOccupancy => p.freeze_occupancy_tripped(v.tight, v.occupancy),
-            Arm::FreezeHeadroom => v.tight && v.headroom < v.ram,
+            Arm::FreezeHeadroom => v.tight && v.headroom < p.freeze_headroom.min(v.ram),
             Arm::KillOccupancyNow => v.tight && v.occupancy >= p.kill_occupancy_now,
             Arm::KillHeadroomNow => v.tight && v.headroom < p.kill_headroom_now,
             Arm::KillOccupancy => v.tight && v.occupancy >= p.kill_occupancy,
@@ -218,12 +221,12 @@ impl Arm {
         }
     }
 
-    fn label(self, p: &Policy) -> String {
+    fn label(self, p: &Policy, ram: u64) -> String {
         let pct = |f: f64| (f * 100.0).round();
         let gb = |b: u64| b as f64 / GIB as f64;
         match self {
             Arm::FreezeOccupancy => format!("compressor >= {}%", pct(p.freeze_occupancy)),
-            Arm::FreezeHeadroom => "swap headroom < RAM".to_string(),
+            Arm::FreezeHeadroom => format!("swap headroom < {}GB", gb(p.freeze_headroom.min(ram))),
             Arm::KillOccupancyNow => format!("compressor >= {}%", pct(p.kill_occupancy_now)),
             Arm::KillHeadroomNow => format!("swap headroom < {}GB", gb(p.kill_headroom_now)),
             Arm::KillOccupancy => format!("compressor >= {}%", pct(p.kill_occupancy)),
@@ -503,7 +506,7 @@ impl Engine {
             let highest = victim.map(|j| rank(reservations, j).0);
             let highest_unqueued = unqueued_victim.map(|j| rank(reservations, j).0);
             let ordinary_kill = highest_unqueued != Some(0) || s.pressure == Pressure::Critical;
-            let reason = self.reasons(if urgent { &kill } else { &freeze });
+            let reason = self.reasons(if urgent { &kill } else { &freeze }, s.ram);
             if immediate {
                 self.kill(
                     now,
@@ -645,9 +648,9 @@ impl Engine {
         )
     }
 
-    fn reasons(&self, arms: &[Arm]) -> String {
+    fn reasons(&self, arms: &[Arm], ram: u64) -> String {
         arms.iter()
-            .map(|a| a.label(&self.policy))
+            .map(|a| a.label(&self.policy, ram))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -745,6 +748,7 @@ mod tests {
             ram: RAM,
             level,
             pressure: Pressure::Normal,
+            vm: None,
         }
     }
 
@@ -1004,6 +1008,7 @@ mod tests {
                     occupancy: step.occupancy,
                     tight: step.tight,
                     frozen: false,
+                    vm: None,
                 },
                 &demand,
                 &mut admitted,
@@ -1624,7 +1629,7 @@ mod tests {
         let signals: Vec<Signals> = (0..9)
             .map(|i| {
                 let mut s = sample(f64::from(i), 0.20, 35);
-                s.headroom = if i % 2 == 0 { 50 * GIB } else { 500 * GIB };
+                s.headroom = if i % 2 == 0 { 12 * GIB } else { 500 * GIB };
                 s
             })
             .collect();
@@ -1817,14 +1822,12 @@ mod tests {
         }
     }
 
-    /// A recorded stall: two admitted jobs frozen at `swap headroom < RAM` stayed frozen for
-    /// 38 minutes, and the queue, which waits for frozen work, admitted nothing until they
-    /// were stopped from outside. The swap volume's free space was below RAM before anything
-    /// froze, and the kernel kept pressure at Warn on the frozen jobs' own memory, so the
-    /// arm could not clear while they stayed frozen. An admitted job is never killed below
-    /// the cliff (#39): past the overdue limit it is resumed instead, oldest first, and the
-    /// freeze tier leaves it running while that pressure lasts and it holds its reservation.
-    /// The kill tier still acts, and once the pressure drains a new episode freezes it again.
+    /// When swap headroom genuinely falls below the freeze threshold while pressure stays
+    /// at Warn, two admitted jobs frozen by the headroom arm cannot clear pressure while
+    /// frozen. An admitted job is never killed below the cliff (#39): past the overdue limit
+    /// it is resumed instead, oldest first, and the freeze tier leaves it running while that
+    /// pressure lasts and it holds its reservation. The kill tier still acts, and once the
+    /// pressure drains a new episode freezes it again.
     #[test]
     fn admitted_jobs_frozen_under_lasting_swap_headroom_pressure_resume_when_overdue() {
         let jobs = [job(10, 100, 18), job(11, 200, 7)];
@@ -1840,9 +1843,8 @@ mod tests {
                 limit: ReservationLimit::Cold(6 * GIB),
             },
         ];
-        // The recorded readings: level 51-53%, pressure Warn, compressor below 60%, swap
-        // headroom about 54 GB on a 96 GB machine, flat for the whole stall. `Normal` is the
-        // same reading at Normal pressure, which is not tight.
+        // Level 52%, pressure Warn, compressor below 60%, swap headroom 12 GB (< 16 GB freeze
+        // threshold). `Normal` is the same reading at Normal pressure, which is not tight.
         let run = |e: &mut Engine,
                    reservations: &[Reservation],
                    times: std::ops::Range<u32>,
@@ -1862,7 +1864,7 @@ mod tests {
         };
         let stalled = || {
             let mut e = Engine::new(Policy::default());
-            let mut stall = run(&mut e, &reservations, 0..903, Pressure::Warn, 54 * GIB);
+            let mut stall = run(&mut e, &reservations, 0..903, Pressure::Warn, 12 * GIB);
             // One reading at Normal pressure right after the first resume does not end its
             // exemption: the freeze arm's strikes have not drained.
             stall.extend(run(
@@ -1870,14 +1872,14 @@ mod tests {
                 &reservations,
                 903..904,
                 Pressure::Normal,
-                54 * GIB,
+                12 * GIB,
             ));
             stall.extend(run(
                 &mut e,
                 &reservations,
                 904..2400,
                 Pressure::Warn,
-                54 * GIB,
+                12 * GIB,
             ));
             assert_eq!(freezes(&stall), [(1.0, 10), (11.0, 11)], "{stall:?}");
             assert!(kills(&stall).is_empty(), "{stall:?}");
@@ -1897,10 +1899,10 @@ mod tests {
             &reservations,
             2400..2404,
             Pressure::Normal,
-            54 * GIB,
+            12 * GIB,
         );
         assert!(calm.is_empty(), "{calm:?}");
-        let again = run(&mut e, &reservations, 2404..2406, Pressure::Warn, 54 * GIB);
+        let again = run(&mut e, &reservations, 2404..2406, Pressure::Warn, 12 * GIB);
         assert_eq!(freezes(&again), [(2405.0, 10)], "{again:?}");
 
         // A job whose reservation has ended (its client went away) is unqueued, and is
@@ -1911,8 +1913,65 @@ mod tests {
             &reservations[1..],
             2400..2401,
             Pressure::Warn,
-            54 * GIB,
+            12 * GIB,
         );
         assert_eq!(freezes(&lapsed), [(2400.0, 10)], "{lapsed:?}");
+    }
+
+    /// Free disk space below RAM (e.g. 54–83 GiB on a 96 GiB machine) must not trigger
+    /// `FreezeHeadroom` under Warn pressure when swap headroom is at least 16 GiB.
+    /// On machines with less than 16 GiB RAM, the threshold caps at RAM.
+    #[test]
+    fn plenty_of_swap_headroom_below_ram_does_not_freeze_under_warn_pressure() {
+        let jobs = [job(10, 100, 12)];
+        let mut e = Engine::new(Policy::default());
+        for headroom in [83 * GIB, 54 * GIB, 16 * GIB] {
+            let readings: Vec<Signals> = (0..10)
+                .map(|t| {
+                    let mut s = sample(f64::from(t), 0.35, 46);
+                    s.pressure = Pressure::Warn;
+                    s.headroom = headroom;
+                    s
+                })
+                .collect();
+            assert!(
+                freezes(&drive(&mut e, &readings, &jobs)).is_empty(),
+                "must not freeze with {} GiB swap headroom",
+                headroom / GIB
+            );
+        }
+
+        // Below 16 GiB freezes after two strikes.
+        let mut e = Engine::new(Policy::default());
+        let low: Vec<Signals> = (0..3)
+            .map(|t| {
+                let mut s = sample(f64::from(t), 0.35, 46);
+                s.pressure = Pressure::Warn;
+                s.headroom = 15 * GIB;
+                s
+            })
+            .collect();
+        assert_eq!(freezes(&drive(&mut e, &low, &jobs)), [(1.0, 10)]);
+
+        // On an 8 GiB machine, freeze_headroom caps at RAM (8 GiB), so 7 GiB freezes while 9 GiB does not.
+        let mut e = Engine::new(Policy::default());
+        let small_ok: Vec<Signals> = (0..3)
+            .map(|t| {
+                let mut s = sample(f64::from(t), 0.20, 35);
+                s.ram = 8 * GIB;
+                s.headroom = 9 * GIB;
+                s
+            })
+            .collect();
+        assert!(freezes(&drive(&mut e, &small_ok, &jobs)).is_empty());
+        let small_low: Vec<Signals> = (3..6)
+            .map(|t| {
+                let mut s = sample(f64::from(t), 0.20, 35);
+                s.ram = 8 * GIB;
+                s.headroom = 7 * GIB;
+                s
+            })
+            .collect();
+        assert_eq!(freezes(&drive(&mut e, &small_low, &jobs)), [(4.0, 10)]);
     }
 }

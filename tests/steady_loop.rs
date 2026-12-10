@@ -151,7 +151,11 @@ fn steady_loop_with_a_frozen_group_does_not_allocate() {
         s.pages = 0.1;
         s.level = 35;
         s.pressure = pressure;
-        s.headroom = if low_swap { s.ram - 1 } else { s.ram * 4 };
+        s.headroom = if low_swap {
+            Policy::default().freeze_headroom.min(s.ram) - 1
+        } else {
+            s.ram * 4
+        };
         runner.tick(&s);
     };
 
@@ -220,6 +224,7 @@ fn steady_loop_with_the_queue_and_no_clients_does_not_allocate() {
         })
         .unwrap(),
     );
+    let steady_vm = signals::read().expect("live signals").vm;
     let mut time = 1000.0;
     let mut tick = || {
         let mut s = signals::read().expect("live signals");
@@ -230,6 +235,7 @@ fn steady_loop_with_the_queue_and_no_clients_does_not_allocate() {
         s.level = 80;
         s.pressure = Pressure::Normal;
         s.headroom = s.ram * 4;
+        s.vm = steady_vm;
         runner.tick(&s);
     };
     // The first samples bring the queue's start-up notes and its first status file.
@@ -336,6 +342,7 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
         })
         .unwrap(),
     );
+    let steady_vm = signals::read().expect("live signals").vm;
     let mut time = 1000.0;
     // Memory is calm, or tight enough to hold a request (nothing the brake acts on). Returns
     // on how many samples so far the queue's work was done: a sample on which the socket
@@ -349,6 +356,7 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
         s.level = level;
         s.pressure = Pressure::Normal;
         s.headroom = s.ram * 4;
+        s.vm = steady_vm;
         runner.tick(&s);
         runner.queue().map_or(0, Broker::scheduled)
     };
@@ -379,7 +387,11 @@ fn steady_loop_with_one_client_waiting_and_one_running_does_not_allocate() {
             tick(35);
         },
         &mut || {
-            status().is_some_and(|q| q.waiting.first().is_some_and(|w| w.need == peak + peak / 4))
+            status().is_some_and(|q| {
+                q.waiting
+                    .first()
+                    .is_some_and(|w| w.need == peak + peak.div_ceil(10))
+            })
         },
     );
     // Warm: the cold measurement window has ended, and the measured peak has settled.

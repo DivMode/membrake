@@ -1085,6 +1085,7 @@ mod tests {
             ram: 96 << 30,
             level: 35,
             pressure: Pressure::Normal,
+            vm: None,
         }
     }
 

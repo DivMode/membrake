@@ -6,10 +6,22 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 
 use crate::engine::Policy;
+use crate::signals::VmMemory;
 use crate::sizes::Demand;
 
 /// Memory is counted in bytes; this is the unit of the defaults.
 pub const GIB: u64 = 1 << 30;
+/// XNU desktop `vm_pageout` protects `10 / 27` (~37%) of available non-compressed memory
+/// for clean file cache (`vm_page_filecache_min_divisor = 27`), leaving `17 / 27` for
+/// uncompressed anonymous pages before the kernel starts compressing them.
+const FILE_CACHE_MIN_NUM: u128 = 10;
+const FILE_CACHE_MIN_DEN: u128 = 27;
+/// Minimum compressed RAM occupied before using the live compression ratio instead of the default.
+const MIN_COMP_SAMPLE: u64 = GIB;
+/// Conservative fallback compression ratio when the compressor holds less than `MIN_COMP_SAMPLE`.
+const DEFAULT_COMP_RATIO: f64 = 1.5;
+/// Upper bound on compression credit so highly compressible outliers cannot inflate the ceiling.
+const MAX_COMP_RATIO: f64 = 2.0;
 /// Memory in use is averaged over this long when deciding whether a command fits (seconds).
 pub const USED_WINDOW: f64 = 5.0;
 /// The cap is learned from the memory in use averaged over this long (seconds).
@@ -60,23 +72,63 @@ pub struct Sample {
     pub tight: bool,
     /// The engine holds at least one frozen job.
     pub frozen: bool,
+    /// Real VM memory breakdown from `host_statistics64`; `None` for legacy level-only samples.
+    pub vm: Option<VmMemory>,
 }
 
 impl Sample {
-    /// Memory in use: what the kernel does not count as available.
+    /// Logical anonymous memory in use on the same 1:1 uncompressed basis as process footprints,
+    /// falling back to `kern.memorystatus_level` when VM statistics are unavailable.
     pub fn used(&self) -> u64 {
-        let in_use = 100 - i128::from(self.level.clamp(0, 100));
-        (i128::from(self.ram) * in_use / 100) as u64
+        match self.vm {
+            Some(vm) => vm
+                .internal
+                .saturating_add(vm.comp_uncomp)
+                .saturating_add(vm.comp_swapped),
+            None => {
+                let in_use = 100 - i128::from(self.level.clamp(0, 100));
+                (i128::from(self.ram) * in_use / 100) as u64
+            }
+        }
+    }
+
+    /// Logical memory ceiling at the engine's tight line (`100 - tight_level` percent of RAM
+    /// occupied by wired + compressed memory), reserving XNU's `10/27` protected file-cache
+    /// share of available memory and translating the compressor budget into uncompressed bytes
+    /// via the bounded live in-RAM compression ratio. Falls back to `100 - tight_level` of RAM
+    /// for level-only samples.
+    pub(crate) fn cap_ceiling(&self, policy: &Policy) -> u64 {
+        self.ceilings(policy).0
+    }
+
+    /// Returns `(logical_ceiling, physical_ceiling)`. `logical_ceiling` includes bounded in-RAM
+    /// compression credit for checks that account for background memory; `physical_ceiling`
+    /// excludes compression credit and never exceeds the tight line (`100 - tight_level` of RAM),
+    /// for timed-out exclusive checks that ignore background memory (#38).
+    fn ceilings(&self, policy: &Policy) -> (u64, u64) {
+        let tight_used = percent(self.ram, (100 - policy.tight_level.clamp(0, 100)) as u64);
+        let Some(vm) = self.vm else {
+            return (tight_used, tight_used);
+        };
+        let available = self.ram.saturating_sub(tight_used.max(vm.wired));
+        let file_cache_min =
+            (u128::from(available) * FILE_CACHE_MIN_NUM / FILE_CACHE_MIN_DEN) as u64;
+        let uncompressed = available.saturating_sub(file_cache_min);
+        let comp_budget = tight_used.saturating_sub(vm.wired);
+        let ratio = if vm.comp_occ >= MIN_COMP_SAMPLE && vm.comp_uncomp > 0 {
+            (vm.comp_uncomp as f64 / vm.comp_occ as f64).clamp(1.0, MAX_COMP_RATIO)
+        } else {
+            DEFAULT_COMP_RATIO
+        };
+        let compressed = (comp_budget as f64 * ratio) as u64;
+        let logical = uncompressed.saturating_add(compressed);
+        let physical = tight_used.min(uncompressed.saturating_add(comp_budget));
+        (logical, physical)
     }
 }
 
 fn percent(ram: u64, percent: u64) -> u64 {
     (u128::from(ram) * u128::from(percent) / 100) as u64
-}
-
-/// The share of RAM in use at the engine's tight line, shared by every cap path.
-fn cap_ceiling(ram: u64, policy: &Policy) -> u64 {
-    percent(ram, (100 - policy.tight_level.clamp(0, 100)) as u64)
 }
 
 /// Recent (time, memory in use) readings in a fixed array, so a step never allocates.
@@ -217,7 +269,7 @@ pub struct Running {
 }
 
 fn with_margin(bytes: u64) -> u64 {
-    bytes.saturating_add(bytes.div_ceil(4))
+    bytes.saturating_add(bytes.div_ceil(10))
 }
 
 fn backfill_end(now: f64, runtime_ms: u64) -> f64 {
@@ -404,10 +456,16 @@ pub struct Scheduler {
     background: History,
     /// None until the first reading says how much RAM there is.
     cap: Option<u64>,
+    /// Lower cap learned under tight memory; `None` tracks `cap_ceiling` directly.
+    learned_cap: Option<u64>,
     cap_ceiling: u64,
+    /// Uncompressed ceiling (no compression credit, bounded by the tight line) for timed-out
+    /// exclusive checks that ignore background memory (#38).
+    physical_ceiling: u64,
     /// The latest reading reaches the freeze tier or is critical.
     freeze_pressure: bool,
     min_job_bytes: u64,
+    tight_level: i32,
     ram: u64,
     /// Background memory averaged over the last `USED_WINDOW`.
     used: u64,
@@ -438,9 +496,12 @@ impl Scheduler {
             history: History::new(),
             background: History::new(),
             cap: None,
+            learned_cap: None,
             cap_ceiling: 0,
+            physical_ceiling: 0,
             freeze_pressure: false,
             min_job_bytes: Policy::default().min_job_bytes,
+            tight_level: Policy::default().tight_level,
             ram: 0,
             used: 0,
             now: 0.0,
@@ -459,9 +520,16 @@ impl Scheduler {
         self.cap
     }
 
+    /// Lower cap currently learned below the ceiling, if any.
+    pub(crate) fn learned_cap(&self) -> Option<u64> {
+        self.learned_cap
+    }
+
     /// Restores an age- and RAM-checked cap before the first step.
     pub(crate) fn restore_cap(&mut self, bytes: u64, sample: &Sample, policy: &Policy) {
-        if bytes <= cap_ceiling(sample.ram, policy) {
+        let ceiling = sample.cap_ceiling(policy);
+        if bytes <= ceiling {
+            self.learned_cap = (bytes < ceiling).then_some(bytes);
             self.cap = Some(bytes);
             self.quiet_since = sample.time;
         }
@@ -591,7 +659,8 @@ impl Scheduler {
 
     fn estimate(&self, job: &Waiting, learned: &dyn Fn(&str) -> Demand) -> Estimate {
         let demand = learned(&job.signature);
-        let cold_default = (4 * GIB).max(self.cap.unwrap_or(0) / 8);
+        let base_cap = percent(self.ram, (100 - self.tight_level.clamp(0, 100)) as u64);
+        let cold_default = (4 * GIB).max(self.cap.unwrap_or(0).min(base_cap) / 8);
         // Another label's peak can be any command sharing this signature, a full suite as
         // well as one test file: it may lower the cold default but never raise it.
         let (mut need, cold) = match demand.bytes.map(with_margin) {
@@ -701,8 +770,8 @@ impl Scheduler {
             Some(ExclusiveAdmission::Reservations)
         } else if self.now - since >= EXCLUSIVE_WAIT_SECONDS
             // Other work's memory may be ignored after the wait; our own reservations may not
-            // pass the tight line (#38).
-            && reserved.saturating_add(need) < self.cap_ceiling
+            // pass the physical tight line without compression credit (#38).
+            && reserved.saturating_add(need) < self.physical_ceiling
         {
             Some(ExclusiveAdmission::TimedOut)
         } else {
@@ -840,8 +909,10 @@ impl Scheduler {
         self.frozen = s.frozen;
         self.freeze_pressure = freeze_pressure;
         self.min_job_bytes = policy.min_job_bytes;
-        self.cap_ceiling = cap_ceiling(s.ram, policy);
-        let mut cap = self.cap.unwrap_or(self.cap_ceiling).min(self.cap_ceiling);
+        self.tight_level = policy.tight_level;
+        let (logical, physical) = s.ceilings(policy);
+        self.cap_ceiling = logical;
+        self.physical_ceiling = physical;
         if self.cap.is_none() {
             self.quiet_since = now;
         }
@@ -857,12 +928,16 @@ impl Scheduler {
         self.used = self.background.average(now, USED_WINDOW);
         if s.tight {
             // Tight readings, including freeze-tier pressure, replace any probed cap.
-            cap = self.history.average(now, CAP_WINDOW).min(self.cap_ceiling);
+            let learned = self.history.average(now, CAP_WINDOW).min(self.cap_ceiling);
+            self.learned_cap = (learned < self.cap_ceiling).then_some(learned);
             self.quiet_since = now;
         }
+        let cap = self
+            .learned_cap
+            .map_or(self.cap_ceiling, |learned| learned.min(self.cap_ceiling));
         self.cap = Some(cap);
 
-        // Held back by the cap and nothing else, for a minute of quiet: try a little more.
+        // Held back by a learned cap and nothing else, for a minute of quiet: try a little more.
         if !s.tight
             && !s.frozen
             && !self.freeze_pressure
@@ -872,10 +947,16 @@ impl Scheduler {
                 .next_for_admission(learned)
                 .is_some_and(|(_, estimate)| !self.fits_memory(estimate.need, self.reserved()))
         {
-            self.cap = Some(
-                cap.saturating_add(percent(s.ram, PROBE_PERCENT))
-                    .min(self.cap_ceiling),
-            );
+            if let Some(current) = self.learned_cap {
+                let next = current.saturating_add(percent(s.ram, PROBE_PERCENT));
+                if next >= self.cap_ceiling {
+                    self.learned_cap = None;
+                    self.cap = Some(self.cap_ceiling);
+                } else {
+                    self.learned_cap = Some(next);
+                    self.cap = Some(next);
+                }
+            }
             self.quiet_since = now;
         }
         self.admit_now(decision_time, s.wall, learned, out);
@@ -1069,6 +1150,7 @@ mod tests {
             occupancy: 0.0,
             tight: level <= Policy::default().tight_level,
             frozen: false,
+            vm: None,
         }
     }
 
@@ -1087,10 +1169,15 @@ mod tests {
 
     fn memory(bytes: Option<u64>) -> Demand {
         Demand {
-            bytes: bytes.or(Some(4 * GIB / 5)),
+            bytes: bytes.or(Some(10 * GIB / 11)),
             runtime_ms: None,
             borrowed: false,
         }
+    }
+
+    /// The exact unmargined peak whose `with_margin` equals `target` (within 1 byte).
+    fn peak_for_reservation(target: u64) -> u64 {
+        target * 10 / 11
     }
 
     fn unknown(_: &str) -> Demand {
@@ -1152,8 +1239,8 @@ mod tests {
         assert_eq!(q.cap(), Some(60 * GIB), "the cap starts at the tight line");
         assert_eq!(
             q.running()[0].need,
-            GIB,
-            "and a stranger is expected to need 1 GiB"
+            with_margin(10 * GIB / 11),
+            "and a stranger is expected to need ~1 GiB"
         );
     }
 
@@ -1270,7 +1357,7 @@ mod tests {
         let default = 60 * GIB / 8;
         assert_eq!(q.reserved(), 2 * default);
         q.observe(first, 8 * GIB, 1.0);
-        assert_eq!(q.reserved(), 10 * GIB + default);
+        assert_eq!(q.reserved(), with_margin(8 * GIB) + default);
     }
 
     #[test]
@@ -1324,17 +1411,24 @@ mod tests {
             Some(sibling),
             "the first run's peak has been stable for 30 s"
         );
-        assert_eq!(q.running()[1].need, 20 * GIB, "125% of the 16 GiB peak");
+        assert_eq!(
+            q.running()[1].need,
+            with_margin(16 * GIB),
+            "110% of the 16 GiB peak"
+        );
 
         let third = ask(&mut q, 3, "watch");
         q.observe(first, peak + peak / 20, 41.0);
         q.observe(sibling, 18 * GIB, 41.0);
         assert_eq!(step(&mut q, &sample(41.0), &learned), Some(third));
-        assert_eq!(q.running()[1].reservation(q.sample_time()), 45 * GIB / 2);
+        assert_eq!(
+            q.running()[1].reservation(q.sample_time()),
+            with_margin(18 * GIB)
+        );
         assert_eq!(
             q.running()[2].need,
-            45 * GIB / 2,
-            "125% of the largest peak, even when it belongs to a newer sibling"
+            with_margin(18 * GIB),
+            "110% of the largest peak, even when it belongs to a newer sibling"
         );
     }
 
@@ -1424,10 +1518,10 @@ mod tests {
         let learned = |signature: &str| sizes.demand(signature);
 
         for (label, expected) in [
-            (Some("repo-x: new"), Some(5 * GIB / 2)),
-            (Some("repo-x: repeat"), Some(5 * GIB / 4)),
+            (Some("repo-x: new"), Some(with_margin(2 * GIB))),
+            (Some("repo-x: repeat"), Some(with_margin(GIB))),
             (Some("repo-y: new"), None),
-            (Some("scratch check"), Some(15 * GIB / 4)),
+            (Some("scratch check"), Some(with_margin(3 * GIB))),
             (Some("other scratch check"), None),
             (Some("cafè: new"), None),
             (None, None),
@@ -1454,7 +1548,7 @@ mod tests {
         let mut q = Scheduler::new();
         let id = q.enqueue(1, bare.clone(), bare, RequestClass::Default, 0.0);
         assert_eq!(step(&mut q, &calm(0.0), &|key| sizes.demand(key)), Some(id));
-        assert_eq!(q.reserved(), 15 * GIB / 2);
+        assert_eq!(q.reserved(), with_margin(6 * GIB));
     }
 
     #[test]
@@ -1488,17 +1582,17 @@ mod tests {
             0.0,
         );
         assert_eq!(step(&mut q, &calm(0.0), &learned), Some(id));
-        assert_eq!(q.reserved(), 25 * GIB, "its own peak plus a quarter");
+        assert_eq!(q.reserved(), with_margin(20 * GIB), "its own peak plus 10%");
         assert!(!q.running()[0].cold);
     }
 
-    /// At 48 GiB background plus 1 GiB reserved, another 11 GiB reaches the cap and waits.
+    /// At 48 GiB background plus ~1 GiB reserved, another 11+ GiB reaches the cap and waits.
     #[test]
     fn a_command_waits_when_background_plus_reservations_reaches_the_cap() {
         let learned = |s: &str| {
             memory(match s {
-                "edge" => Some(44 * GIB / 5),
-                "fits" => Some(8 * GIB),
+                "edge" => Some(10 * GIB + 1),
+                "fits" => Some(9 * GIB),
                 _ => None,
             })
         };
@@ -1511,14 +1605,14 @@ mod tests {
 
         let edge = ask(&mut q, 2, "edge");
         assert_eq!(run(&mut q, 11, 20, 52, &learned), None);
-        assert_eq!(q.waiting().len(), 1, "48 + 1 + 11 equals 60");
+        assert_eq!(q.waiting().len(), 1, "48 + 1 + 11 reaches 60");
 
         q.release(edge);
         let fits = ask(&mut q, 2, "fits");
         assert_eq!(
             step(&mut q, &at(21.0, 52), &learned),
             Some(fits),
-            "48 + 1 + 10 is under 60"
+            "48 + 1 + 9.9 is under 60"
         );
     }
 
@@ -1574,14 +1668,14 @@ mod tests {
         assert!(
             q.running()
                 .iter()
-                .all(|r| r.need == GIB && r.admitted == 0.0)
+                .all(|r| r.need == with_margin(10 * GIB / 11) && r.admitted == 0.0)
         );
     }
 
     #[test]
     fn the_entire_memory_commitment_remains_when_footprint_falls_or_is_missing() {
         let mut q = Scheduler::new();
-        let need = |_: &str| memory(Some(12 * GIB));
+        let need = |_: &str| memory(Some(14 * GIB));
         let ids: Vec<_> = (1..=3).map(|s| ask(&mut q, s, "build")).collect();
         let mut out = Vec::new();
         q.step(&calm(0.0), &need, &mut out);
@@ -1602,7 +1696,7 @@ mod tests {
             q.step(&calm(time), &need, &mut out);
             assert!(out.is_empty());
         }
-        assert_eq!(q.reserved(), 50 * GIB);
+        assert_eq!(q.reserved(), 2 * with_margin(20 * GIB));
         q.release(ids[0]);
         assert_eq!(step(&mut q, &calm(51.0), &need), Some(ids[2]));
     }
@@ -1612,7 +1706,7 @@ mod tests {
         let mut q = Scheduler::new();
         let id = ask(&mut q, 1, "build");
         step(&mut q, &calm(0.0), &unknown);
-        assert_eq!(q.reserved(), GIB);
+        assert_eq!(q.reserved(), with_margin(10 * GIB / 11));
         q.observe(id, 2 * GIB, 1.0);
         q.observe(id, 0, 2.0);
         assert_eq!(q.reserved(), with_margin(2 * GIB));
@@ -1756,7 +1850,7 @@ mod tests {
             q.observe(first, bytes, time);
             step(&mut q, &sample(time), &learned);
         }
-        assert_eq!(q.reserved(), 205 * GIB / 16);
+        assert_eq!(q.reserved(), with_margin(41 * GIB / 4));
 
         let sibling = ask(&mut q, 2, "build");
         // 10.75 GiB is above the discount's 10 GiB reference, but only 4.88%
@@ -1771,9 +1865,9 @@ mod tests {
         let mut q = Scheduler::new();
         let learned = |s: &str| {
             let (gib, seconds) = match s {
-                "watch" => (8, None),
-                "blocker" => (16, Some(10)),
-                "head" => (23, Some(2)),
+                "watch" => (9, None),
+                "blocker" => (18, Some(10)),
+                "head" => (27, Some(2)),
                 "short" => (2, Some(2)),
                 "long" => (2, Some(20)),
                 _ => (2, None),
@@ -1820,7 +1914,7 @@ mod tests {
     }
 
     fn easy_backfill_beside_the_head_at_start(api_learned: bool) {
-        let peak = |tenths_gib: u64| (tenths_gib * GIB / 10) * 4 / 5;
+        let peak = |tenths_gib: u64| peak_for_reservation(tenths_gib * GIB / 10);
         let learned = |name: &str| {
             let (tenths_gib, seconds) = match name {
                 "ordering" => (151, 110),
@@ -1884,7 +1978,7 @@ mod tests {
 
     #[test]
     fn easy_backfill_rejects_a_long_job_that_exceeds_the_cap_alongside_the_head_at_start() {
-        let peak = |tenths_gib: u64| (tenths_gib * GIB / 10) * 4 / 5;
+        let peak = |tenths_gib: u64| peak_for_reservation(tenths_gib * GIB / 10);
         let learned = |name: &str| {
             let (tenths_gib, seconds) = match name {
                 "ordering" => (151, 110),
@@ -1948,7 +2042,7 @@ mod tests {
         // Test both a long first backfill (expected_end > start) and a margin-gap first
         // backfill (expected_end = 105 <= 110, but margined backfill_end = 115 > 110).
         for first_runtime_s in [225_u64, 40] {
-            let peak = |tenths_gib: u64| (tenths_gib * GIB / 10) * 4 / 5;
+            let peak = |tenths_gib: u64| peak_for_reservation(tenths_gib * GIB / 10);
             let learned = |name: &str| {
                 let (tenths_gib, seconds) = match name {
                     "ordering" => (151, 110),
@@ -2018,8 +2112,8 @@ mod tests {
         let learned = |s: &str| Demand {
             bytes: Some(
                 match s {
-                    "watch" => 24,
-                    "head" => 20,
+                    "watch" => 28,
+                    "head" => 24,
                     _ => 1,
                 } * GIB,
             ),
@@ -2030,7 +2124,7 @@ mod tests {
         step(&mut q, &calm(0.0), &learned);
         let head = ask(&mut q, 2, "head");
         let small = ask(&mut q, 3, "small");
-        // The watch and head cannot coexist even if the watch's charge drops to 20 GiB.
+        // The watch and head cannot coexist even if the watch's charge drops to 17.6 GiB.
         q.observe(watch, 16 * GIB, 1.0);
         assert_eq!(step(&mut q, &at(1.0, 64), &learned), Some(small));
         q.release(watch);
@@ -2043,9 +2137,9 @@ mod tests {
         let learned = |name: &str| {
             memory(Some(
                 GIB * match name {
-                    "watch" => 20,
-                    "head" => 18,
-                    _ => 4,
+                    "watch" => 23,
+                    "head" => 21,
+                    _ => 5,
                 },
             ))
         };
@@ -2057,8 +2151,8 @@ mod tests {
 
         let tick = |q: &mut Scheduler, time| {
             q.observe(watch, 8 * GIB, time);
-            q.observe(worker, 4 * GIB, time);
-            step(q, &at(time, 68), &learned)
+            q.observe(worker, 5 * GIB, time);
+            step(q, &at(time, 67), &learned)
         };
         for t in 1..30 {
             tick(&mut q, f64::from(t));
@@ -2068,16 +2162,16 @@ mod tests {
         let head = ask_at(&mut q, 3, "head", wall - 61.0);
         let small = ask_at(&mut q, 4, "small", wall);
         assert_eq!(q.used(), 20 * GIB);
-        assert_eq!(q.reserved(), 30 * GIB);
+        assert_eq!(q.reserved(), with_margin(23 * GIB) + with_margin(5 * GIB));
         assert_eq!(
             tick(&mut q, 30.0),
             None,
-            "a 5 GiB backfill fits now but would delay the head"
+            "a 5.5 GiB backfill fits now but would delay the head"
         );
         assert_eq!(
             tick(&mut q, 31.0),
             Some(head),
-            "the head fits once the watch is charged 10 GiB"
+            "the head fits once the watch is charged 8.8 GiB"
         );
         assert_eq!(q.waiting()[0].id, small);
     }
@@ -2085,14 +2179,14 @@ mod tests {
     #[test]
     fn a_young_head_allows_fitting_backfills_until_it_has_waited_one_minute() {
         let learned = |name: &str| {
-            memory(Some(
+            memory(Some(peak_for_reservation(
                 match name {
-                    "watch" => 8,
-                    "blocker" => 16,
-                    "head" => 22,
-                    _ => 3,
+                    "watch" => 10,
+                    "blocker" => 20,
+                    "head" => 28,
+                    _ => 4,
                 } * GIB,
-            ))
+            )))
         };
         let mut q = Scheduler::new();
         let watch = ask(&mut q, 1, "watch");
@@ -2112,7 +2206,6 @@ mod tests {
             [first, second],
             "two fit while the head has waited 59 seconds"
         );
-        assert_eq!(q.used() + q.reserved(), 115 * GIB / 2);
         assert!(q.used() + q.reserved() < q.cap().unwrap());
         assert_eq!(
             q.waiting().iter().map(|w| w.id).collect::<Vec<_>>(),
@@ -2123,7 +2216,7 @@ mod tests {
         q.release(second);
         q.step(&calm(61.0), &learned, &mut out);
         assert!(
-            q.fits_memory(15 * GIB / 4, q.reserved()),
+            q.fits_memory(4 * GIB, q.reserved()),
             "the third request fits now"
         );
         assert!(
@@ -2144,10 +2237,10 @@ mod tests {
         let learned = |name: &str| {
             memory(Some(
                 match name {
-                    "watch" => 20,
-                    "blocker" => 8,
-                    "head" => 10,
-                    _ => 3,
+                    "watch" => 23,
+                    "blocker" => 10,
+                    "head" => 12,
+                    _ => 4,
                 } * GIB,
             ))
         };
@@ -2236,7 +2329,7 @@ mod tests {
             view.waiting[0].reason,
             WaitReason::Cap {
                 used: 20 * GIB,
-                reserved: 30 * GIB * 5 / 4,
+                reserved: with_margin(30 * GIB),
                 cap: 60 * GIB,
             }
         );
@@ -2393,7 +2486,8 @@ mod tests {
     #[test]
     fn two_large_reservations_never_run_together_past_the_tight_line() {
         let reservation = 383 * GIB / 10;
-        let learned = |_: &str| memory(Some(reservation * 4 / 5));
+        let peak = peak_for_reservation(reservation);
+        let learned = |_: &str| memory(Some(peak));
         let reading = |time, level| Sample {
             ram: 96 * GIB,
             occupancy: 0.75,
@@ -2402,7 +2496,10 @@ mod tests {
         let mut q = Scheduler::new();
         let running = ask(&mut q, 1, "build");
         assert_eq!(step(&mut q, &reading(0.0, 87), &learned), Some(running));
-        assert_eq!(q.running()[0].reservation(q.sample_time()), reservation);
+        assert_eq!(
+            q.running()[0].reservation(q.sample_time()),
+            with_margin(peak)
+        );
         let head = ask(&mut q, 2, "build");
         assert_eq!(step(&mut q, &reading(1.0, 35), &learned), None);
         assert_eq!(q.cap(), Some(3744 * GIB / 100), "the head is now oversized");
@@ -2576,7 +2673,11 @@ mod tests {
     fn the_start_and_exclusive_reservation_ceiling_follow_the_tight_line() {
         let policy = Policy::default();
         let ceiling = at(0.0, policy.tight_level).used();
-        let learned = |name: &str| memory(Some(if name == "head" { 40 } else { 8 } * GIB));
+        let learned = |name: &str| {
+            memory(Some(peak_for_reservation(
+                if name == "head" { 50 } else { 10 } * GIB,
+            )))
+        };
         let mut q = Scheduler::new();
         ask(&mut q, 1, "watch");
         step(&mut q, &calm(0.0), &learned);
@@ -2601,7 +2702,11 @@ mod tests {
         // A smaller head is eligible for the same exclusive rule below the ceiling.
         q.release(head);
         let smaller = ask(&mut q, 2, "smaller head");
-        let learned = |name: &str| memory(Some(if name == "smaller head" { 39 } else { 8 } * GIB));
+        let learned = |name: &str| {
+            memory(Some(peak_for_reservation(
+                if name == "smaller head" { 48 } else { 10 } * GIB,
+            )))
+        };
         assert_eq!(step(&mut q, &at(4.0, 99), &learned), Some(smaller));
         assert_eq!(
             q.running()[1].exclusive,
@@ -2668,9 +2773,9 @@ mod tests {
             q.snapshot(learned, &mut view);
             view.waiting[0].need
         };
-        assert_eq!(need(&q, &unknown), GIB);
+        assert_eq!(need(&q, &unknown), with_margin(10 * GIB / 11));
         let learned = |s: &str| memory((s == "bun run test").then_some(30 * GIB));
-        assert_eq!(need(&q, &learned), 30 * GIB * 5 / 4);
+        assert_eq!(need(&q, &learned), with_margin(30 * GIB));
 
         // 45 + 37.5 is over the 60 GiB cap; 45 + the default 1 is not.
         assert_eq!(run(&mut q, 11, 20, 55, &learned), None);
@@ -2755,8 +2860,8 @@ mod tests {
         let mut q = Scheduler::new();
         let learned = |name: &str| {
             let (gib, seconds) = match name {
-                "incumbent" => (16, 10),
-                "ci" => (31, 2),
+                "incumbent" => (18, 10),
+                "ci" => (36, 2),
                 "long" => (2, 20),
                 "short" => (2, 2),
                 _ => unreachable!(),
@@ -2872,9 +2977,9 @@ mod tests {
         let learned = |s: &str| Demand {
             bytes: Some(
                 match s {
-                    "watch" => 8,
-                    "blocker" => 16,
-                    "head" => 23,
+                    "watch" => 10,
+                    "blocker" => 18,
+                    "head" => 26,
                     _ => 2,
                 } * GIB,
             ),
@@ -2893,5 +2998,341 @@ mod tests {
         ask(&mut q, 1, "late");
         q.admit_now(9.4, calm(9.4).wall, &learned, &mut out);
         assert!(out.is_empty());
+    }
+
+    fn vm_sample(time: f64, ram_gb: u64, level: i32, vm: VmMemory) -> Sample {
+        Sample {
+            time,
+            wall: 1.7e9 + time,
+            ram: ram_gb * GIB,
+            level,
+            occupancy: 0.1,
+            tight: level <= Policy::default().tight_level,
+            frozen: false,
+            vm: Some(vm),
+        }
+    }
+
+    /// Regression test for #68: background anonymous memory stays invariant when admitted jobs
+    /// allocate uncompressed heap or when the VM compresses pages (job or background).
+    #[test]
+    fn vm_memory_background_stays_invariant_under_job_allocation_and_compression() {
+        let mut q = Scheduler::new();
+        let learned = |_: &str| memory(Some(15 * GIB));
+        let job = ask(&mut q, 1, "unit");
+
+        // Idle 96 GiB Mac: 6 GiB wired, 42 GiB uncompressed anon, 20 GiB compressed in 10 GiB RAM.
+        let idle = VmMemory {
+            wired: 6 * GIB,
+            internal: 42 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        assert_eq!(
+            step(&mut q, &vm_sample(0.0, 96, 82, idle), &learned),
+            Some(job)
+        );
+        assert_eq!(q.used(), 62 * GIB, "idle logical anonymous background");
+
+        // Job allocates 15 GiB uncompressed heap while kern.memorystatus_level stays flat at 82%.
+        let mut after_alloc = idle;
+        after_alloc.internal += 15 * GIB;
+        for t in 1..=6 {
+            let time = f64::from(t);
+            q.observe(job, 15 * GIB, time);
+            step(&mut q, &vm_sample(time, 96, 82, after_alloc), &learned);
+        }
+        assert_eq!(
+            q.used(),
+            62 * GIB,
+            "background must not collapse when job allocates"
+        );
+
+        // Kernel compresses 20 GiB of anonymous pages into 10 GiB of compressor RAM.
+        let compressed = VmMemory {
+            wired: 6 * GIB,
+            internal: after_alloc.internal - 20 * GIB,
+            comp_occ: 20 * GIB,
+            comp_uncomp: 40 * GIB,
+            comp_swapped: 0,
+        };
+        for t in 7..=12 {
+            let time = f64::from(t);
+            q.observe(job, 15 * GIB, time);
+            step(&mut q, &vm_sample(time, 96, 72, compressed), &learned);
+        }
+        assert_eq!(
+            q.used(),
+            62 * GIB,
+            "background stays invariant under compression"
+        );
+    }
+
+    /// Regression test for #68 safety: unqueued background anonymous growth is visible
+    /// immediately even while kern.memorystatus_level stays at 80%.
+    #[test]
+    fn vm_memory_sees_background_growth_while_memorystatus_level_is_flat() {
+        let mut q = Scheduler::new();
+        let learned = |_: &str| memory(Some(30 * GIB));
+        let first = ask(&mut q, 1, "first");
+        let idle = VmMemory {
+            wired: 6 * GIB,
+            internal: 40 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        // Ceiling at R = 2.0, wired = 6 GiB on 96 GiB: 38.4 * 17/27 + 2 * 51.6 = 127.38 GiB.
+        assert_eq!(
+            step(&mut q, &vm_sample(0.0, 96, 82, idle), &learned),
+            Some(first)
+        );
+
+        // An unqueued process allocates 55 GiB of anonymous memory while level stays at 80%.
+        let bloated = VmMemory {
+            internal: 95 * GIB,
+            ..idle
+        };
+        let second = ask(&mut q, 2, "second");
+        for t in 1..=6 {
+            let time = f64::from(t);
+            q.observe(first, 10 * GIB, time);
+            assert_eq!(
+                step(&mut q, &vm_sample(time, 96, 80, bloated), &learned),
+                None,
+                "105 GiB background + 33 GiB reserved + 33 GiB need exceeds 127.4 GiB ceiling"
+            );
+        }
+        assert_eq!(q.used(), 105 * GIB);
+        assert_eq!(q.waiting()[0].id, second);
+    }
+
+    #[test]
+    fn vm_memory_cap_ceiling_scales_with_compression_and_handles_wired_bounds() {
+        let policy = Policy::default();
+        let ceil = |vm: VmMemory| vm_sample(0.0, 96, 80, vm).cap_ceiling(&policy);
+
+        // 1. Measured 2.0x compression ratio, 6 GiB wired: 38.4 * 17/27 + 2.0 * 51.6 = 127.38 GiB.
+        let r2 = ceil(VmMemory {
+            wired: 6 * GIB,
+            internal: 40 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        });
+        assert!((r2 as f64 / GIB as f64 - 127.38).abs() < 0.05, "got {r2}");
+
+        // 2. Fallback 1.5x when comp_occ < 1 GiB (fresh boot): 24.18 + 1.5 * 51.6 = 101.58 GiB.
+        let boot = ceil(VmMemory {
+            wired: 6 * GIB,
+            internal: 20 * GIB,
+            comp_occ: GIB / 2,
+            comp_uncomp: 5 * GIB,
+            comp_swapped: 0,
+        });
+        assert!(
+            (boot as f64 / GIB as f64 - 101.58).abs() < 0.05,
+            "got {boot}"
+        );
+
+        // 3. Upper clamp at 2.0x against synthetic 10:1 zero pages.
+        let clamped_hi = ceil(VmMemory {
+            wired: 6 * GIB,
+            internal: 20 * GIB,
+            comp_occ: 5 * GIB,
+            comp_uncomp: 50 * GIB,
+            comp_swapped: 0,
+        });
+        assert_eq!(clamped_hi, r2);
+
+        // 4. Lower clamp at 1.0x (incompressible data): 24.18 + 51.6 = 75.78 GiB.
+        let clamped_lo = ceil(VmMemory {
+            wired: 6 * GIB,
+            internal: 20 * GIB,
+            comp_occ: 5 * GIB,
+            comp_uncomp: 4 * GIB,
+            comp_swapped: 0,
+        });
+        assert!(
+            (clamped_lo as f64 / GIB as f64 - 75.78).abs() < 0.05,
+            "got {clamped_lo}"
+        );
+
+        // 5. Swapped-out pages must not inflate the compression ratio, while staying in used().
+        let swapped = VmMemory {
+            wired: 6 * GIB,
+            internal: 20 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 10 * GIB,
+            comp_swapped: 20 * GIB,
+        };
+        let swapped_sample = vm_sample(0.0, 96, 80, swapped);
+        assert_eq!(
+            swapped_sample.cap_ceiling(&policy),
+            clamped_lo,
+            "swapped pages must not raise an incompressible workload's ratio above 1.0x"
+        );
+        assert_eq!(
+            swapped_sample.used(),
+            50 * GIB,
+            "used() keeps swapped pages to match ri_phys_footprint"
+        );
+
+        // 6. Wired exceeding tight_used (e.g. 80 GiB pinned by GPU): 16 * 17/27 = 10.07 GiB.
+        let heavy_wired = ceil(VmMemory {
+            wired: 80 * GIB,
+            internal: 4 * GIB,
+            comp_occ: 2 * GIB,
+            comp_uncomp: 4 * GIB,
+            comp_swapped: 0,
+        });
+        assert!(
+            (heavy_wired as f64 / GIB as f64 - 10.07).abs() < 0.05,
+            "got {heavy_wired}"
+        );
+    }
+
+    #[test]
+    fn vm_memory_learned_cap_tracks_ceiling_across_wired_jitter_and_probes_back() {
+        let mut q = Scheduler::new();
+        let base = VmMemory {
+            wired: 6 * GIB,
+            internal: 40 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        let s0 = vm_sample(0.0, 96, 80, base);
+        let c0 = s0.cap_ceiling(&Policy::default());
+        step(&mut q, &s0, &unknown);
+        assert_eq!(q.cap(), Some(c0));
+        assert_eq!(q.learned_cap(), None);
+
+        // Transient +2 GiB wired spike lowers the ceiling, then recovers immediately when wired falls.
+        let spiked = VmMemory {
+            wired: 8 * GIB,
+            ..base
+        };
+        let s1 = vm_sample(1.0, 96, 80, spiked);
+        step(&mut q, &s1, &unknown);
+        assert!(q.cap().unwrap() < c0);
+        step(&mut q, &vm_sample(2.0, 96, 80, base), &unknown);
+        assert_eq!(
+            q.cap(),
+            Some(c0),
+            "wired jitter must not latch cap downward"
+        );
+
+        // A real tight reading learns a lower cap; probing climbs back and clears learned_cap.
+        let job_a = ask(&mut q, 1, "a");
+        let big = |_: &str| memory(Some(60 * GIB));
+        assert_eq!(
+            step(&mut q, &vm_sample(3.0, 96, 80, base), &big),
+            Some(job_a)
+        );
+        let tight_vm = VmMemory {
+            wired: 6 * GIB,
+            internal: 75 * GIB,
+            comp_occ: 20 * GIB,
+            comp_uncomp: 40 * GIB,
+            comp_swapped: 0,
+        };
+        let mut tight = vm_sample(20.0, 96, 40, tight_vm);
+        tight.tight = true;
+        step(&mut q, &tight, &big);
+        assert!(q.learned_cap().is_some());
+        let learned = q.cap().unwrap();
+        assert!(learned < c0);
+
+        ask(&mut q, 2, "b");
+        for step_idx in 1..=6 {
+            let t = 20.0 + f64::from(step_idx) * PROBE_AFTER;
+            step(&mut q, &vm_sample(t, 96, 80, base), &big);
+        }
+        assert_eq!(q.learned_cap(), None);
+        assert_eq!(q.cap(), Some(c0));
+    }
+
+    #[test]
+    fn cold_default_stays_bounded_when_vm_cap_exceeds_ram() {
+        let mut q = Scheduler::new();
+        let cold = |_: &str| Demand::default();
+        let vm = VmMemory {
+            wired: 6 * GIB,
+            internal: 40 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        let id = ask(&mut q, 1, "new-job");
+        assert_eq!(step(&mut q, &vm_sample(0.0, 96, 80, vm), &cold), Some(id));
+        assert!(q.cap().unwrap() > 96 * GIB);
+        assert_eq!(
+            q.running()[0].need,
+            percent(96 * GIB, 60) / 8,
+            "cold default stays at 7.2 GiB on 96 GiB RAM instead of scaling with logical cap"
+        );
+    }
+
+    /// Regression test for #38 on the VM basis: after `EXCLUSIVE_WAIT_SECONDS`, the timed-out
+    /// exclusive check ignores background memory and therefore checks our own reservations
+    /// against the physical tight line (no compression credit), never the ~127 GiB logical cap.
+    #[test]
+    fn vm_memory_timed_out_exclusive_head_respects_physical_tight_line() {
+        let mut q = Scheduler::new();
+        let big = |_: &str| memory(Some(35 * GIB)); // 38.5 GiB with 10% margin; 2x = 77 GiB
+        let base = VmMemory {
+            wired: 6 * GIB,
+            internal: 15 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        let first = ask(&mut q, 1, "first");
+        assert_eq!(
+            step(&mut q, &vm_sample(0.0, 96, 80, base), &big),
+            Some(first)
+        );
+
+        // Tight reading lowers the learned cap to 35 GiB (< 38.5 GiB need), making `second` exclusive.
+        let mut tight = vm_sample(1.0, 96, 40, base);
+        tight.tight = true;
+        step(&mut q, &tight, &big);
+        assert!(q.cap().unwrap() < with_margin(35 * GIB));
+
+        // Background rises to 60 GiB so background + reserved + need (137 GiB) exceeds logical cap.
+        let busy = VmMemory {
+            wired: 6 * GIB,
+            internal: 40 * GIB,
+            comp_occ: 10 * GIB,
+            comp_uncomp: 20 * GIB,
+            comp_swapped: 0,
+        };
+        let second = ask(&mut q, 2, "second");
+        assert_eq!(step(&mut q, &vm_sample(2.0, 96, 80, busy), &big), None);
+
+        // Even after waiting past EXCLUSIVE_WAIT_SECONDS on a fresh calm reading, 77 GiB of our
+        // own reservations exceeds the 57.6 GiB physical tight line (despite being < 127.4 GiB).
+        assert_eq!(
+            step(
+                &mut q,
+                &vm_sample(2.0 + EXCLUSIVE_WAIT_SECONDS + 1.0, 96, 80, busy),
+                &big
+            ),
+            None,
+            "two 38.5 GiB reservations must not run together via timed-out exclusive admission"
+        );
+
+        // Once the first finishes, the exclusive head starts alone.
+        q.release(first);
+        assert_eq!(
+            step(
+                &mut q,
+                &vm_sample(2.0 + EXCLUSIVE_WAIT_SECONDS + 2.0, 96, 80, busy),
+                &big
+            ),
+            Some(second)
+        );
     }
 }
