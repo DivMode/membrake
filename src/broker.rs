@@ -38,7 +38,7 @@ use crate::jobs::{self, AGENT_CLI, Inspector, Job, Probe, ProcessTable, Regex};
 use crate::queue::{
     Id, Released, RequestClass, Reservation, Sample, Scheduler, Snapshot, WaitReason,
 };
-use crate::runner::{age, gb};
+use crate::runner::{age, memory_size};
 use crate::signals::{self, Signals};
 use crate::sizes::Sizes;
 use crate::spool::Spool;
@@ -212,7 +212,7 @@ fn released_note(released: &Released, exit: Option<i32>) -> String {
                 "{} finished after {} ({ending}), peak {}",
                 r.label,
                 age(wall - r.since),
-                gb(r.peak)
+                memory_size(r.peak)
             )
         }
     }
@@ -226,14 +226,14 @@ fn admission_notes(view: &Snapshot, admitted: &[Id], dry_run: bool, out: &mut Ve
             out.push((
                 "queue",
                 format!(
-                    "{}admit {} (session {}) after {}: expects {}, {} in use of a {} cap{}",
+                    "{}admit {} (session {}) after {}: expects {}, {} background, {} cap{}",
                     if dry_run { "dry run, would " } else { "" },
                     job.label,
                     job.session,
                     age(job.waited),
-                    gb(job.need),
-                    gb(view.used),
-                    gb(view.cap),
+                    memory_size(job.need),
+                    memory_size(view.used),
+                    memory_size(view.cap),
                     job.exclusive.map_or_else(String::new, |rule| {
                         format!("; exclusive memory turn: {}", rule.reason())
                     }),
@@ -487,7 +487,7 @@ pub struct Broker {
     core: Arc<Mutex<Core>>,
     stop: Arc<AtomicBool>,
     socket: PathBuf,
-    _pidfile: fs::File,
+    pidfile: fs::File,
     heartbeat: HeartbeatWriter,
     sampling: Arc<AtomicBool>,
     sample_started: Instant,
@@ -607,7 +607,7 @@ impl Broker {
             core,
             stop,
             socket: opts.socket,
-            _pidfile: pidfile,
+            pidfile,
             heartbeat,
             sampling,
             sample_started: Instant::now(),
@@ -848,6 +848,10 @@ impl Drop for Broker {
                 let _ = answer.recv_timeout(SHUTDOWN_WAIT);
             }
         }
+        // A concurrent spawn can hold a duplicate until exec. Closing our copy alone
+        // would leave the queue looking live after we removed its socket.
+        // SAFETY: this broker still owns the locked pidfile.
+        unsafe { libc::flock(self.pidfile.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -856,25 +860,27 @@ impl Drop for Broker {
 
 /// The status file, in text. One header line, then one line per fact:
 /// `daemon`, `ram`, `cap` and `used` (bytes), `wait` rows in queue order
-/// (position, session, wall-clock seconds when it asked, need, reason, label, optional class)
-/// and `run` rows (session, wall-clock seconds when it was admitted, group or 0, peak, label).
+/// (position, session, request time, need, estimate type, reason, label, optional class)
+/// and `run` rows (session, admission time, group or 0, peak, reservation, current footprint
+/// or empty when unsampled, stopped member, label). Times are wall-clock seconds.
 fn render(view: &Snapshot, out: &mut String) {
     let _ = writeln!(
         out,
-        "queue\tv2\ndaemon\t{}\nram\t{}\ncap\t{}\nused\t{}",
+        "queue\tv3\ndaemon\t{}\nram\t{}\ncap\t{}\nused\t{}",
         std::process::id(),
         view.ram,
         view.cap,
-        view.used >> 20 << 20
+        view.used
     );
     for w in &view.waiting {
         let _ = write!(
             out,
-            "wait\t{}\t{}\t{}\t{}\t{}{}{}\t{}",
+            "wait\t{}\t{}\t{}\t{}\t{}\t{}{}{}\t{}",
             w.position,
             w.session,
             w.since as u64,
             w.need,
+            if w.cold { "cold" } else { "learned" },
             if w.stalled { "stalled: " } else { "" },
             w.reason,
             if !w.stalled {
@@ -892,11 +898,15 @@ fn render(view: &Snapshot, out: &mut String) {
         out.push('\n');
     }
     for r in &view.running {
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "run\t{}\t{}\t{}\t{}\t{}",
-            r.session, r.since as u64, r.pgid, r.peak, r.label
+            "run\t{}\t{}\t{}\t{}\t{}\t",
+            r.session, r.since as u64, r.pgid, r.peak, r.need
         );
+        if let Some(bytes) = r.current {
+            let _ = write!(out, "{bytes}");
+        }
+        let _ = writeln!(out, "\t{}\t{}", r.stopped, r.label);
     }
 }
 
@@ -905,6 +915,7 @@ pub struct WaitRow {
     pub session: i32,
     pub since: f64,
     pub need: u64,
+    pub cold: bool,
     pub reason: String,
     pub label: String,
     pub class: RequestClass,
@@ -915,6 +926,9 @@ pub struct RunRow {
     pub since: f64,
     pub pgid: i32,
     pub peak: u64,
+    pub reserved: Option<u64>,
+    pub current: Option<u64>,
+    pub stopped: bool,
     pub label: String,
 }
 
@@ -931,9 +945,10 @@ pub struct QueueFile {
 impl QueueFile {
     pub fn parse(text: &str) -> Option<QueueFile> {
         let mut lines = text.lines();
-        let has_reason = match lines.next()? {
-            "queue\tv1" => false,
-            "queue\tv2" => true,
+        let version = match lines.next()? {
+            "queue\tv1" => 1,
+            "queue\tv2" => 2,
+            "queue\tv3" => 3,
             _ => return None,
         };
         let mut file = QueueFile {
@@ -945,40 +960,64 @@ impl QueueFile {
             running: Vec::new(),
         };
         for line in lines {
-            let f: Vec<&str> = line.splitn(6, '\t').collect();
+            let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["daemon", v] => file.daemon = v.parse().ok()?,
                 ["ram", v] => file.ram = v.parse().ok()?,
                 ["cap", v] => file.cap = v.parse().ok()?,
                 ["used", v] => file.used = v.parse().ok()?,
-                ["wait", position, session, since, need, tail] => {
-                    let (reason, label, class) = if has_reason {
-                        let (reason, tail) = tail.split_once('\t')?;
-                        let (label, class) = match tail.split_once('\t') {
-                            Some((label, class)) => (label, class.parse().ok()?),
-                            None => (tail, RequestClass::Default),
-                        };
-                        (reason, label, class)
-                    } else {
-                        ("", *tail, RequestClass::Default)
+                ["wait", position, session, since, need, tail @ ..] => {
+                    let (cold, tail) = match (version, tail) {
+                        (3, ["cold", rest @ ..]) => (true, rest),
+                        (3, ["learned", rest @ ..]) => (false, rest),
+                        (3, _) => return None,
+                        _ => (false, tail),
+                    };
+                    let (reason, label, class) = match (version, tail) {
+                        (1, [label]) => ("", label, RequestClass::Default),
+                        (2 | 3, [reason, label]) => (*reason, label, RequestClass::Default),
+                        (2 | 3, [reason, label, class]) => (*reason, label, class.parse().ok()?),
+                        _ => return None,
                     };
                     file.waiting.push(WaitRow {
                         position: position.parse().ok()?,
                         session: session.parse().ok()?,
                         since: since.parse().ok()?,
                         need: need.parse().ok()?,
+                        cold,
                         reason: reason.to_string(),
                         label: label.to_string(),
                         class,
                     });
                 }
-                ["run", session, since, pgid, peak, label] => file.running.push(RunRow {
-                    session: session.parse().ok()?,
-                    since: since.parse().ok()?,
-                    pgid: pgid.parse().ok()?,
-                    peak: peak.parse().ok()?,
-                    label: label.to_string(),
-                }),
+                ["run", session, since, pgid, peak, tail @ ..] => {
+                    let (reserved, current, stopped, label) = match (version, tail) {
+                        (1 | 2, [label]) => (None, None, false, label),
+                        (3, [charge, bytes, stopped, label]) => {
+                            let current = match *bytes {
+                                "" => None,
+                                bytes => Some(bytes.parse().ok()?),
+                            };
+                            (
+                                Some(charge.parse().ok()?),
+                                current,
+                                stopped.parse().ok()?,
+                                label,
+                            )
+                        }
+                        _ => return None,
+                    };
+                    file.running.push(RunRow {
+                        session: session.parse().ok()?,
+                        since: since.parse().ok()?,
+                        pgid: pgid.parse().ok()?,
+                        peak: peak.parse().ok()?,
+                        reserved,
+                        current,
+                        stopped,
+                        label: label.to_string(),
+                    });
+                }
                 _ => return None,
             }
         }
@@ -2322,7 +2361,12 @@ mod tests {
             panic!("a live socket was taken over");
         };
         assert!(taken.contains("served by another process"), "{taken}");
+        // A concurrent child can still have a copy of the descriptor at restart.
+        let inherited = broker.pidfile.try_clone().unwrap();
         drop(broker);
+        let restarted = Broker::start(options(&stale)).unwrap();
+        drop(inherited);
+        drop(restarted);
 
         let file = dir.join("file.sock");
         fs::write(&file, "mine").unwrap();

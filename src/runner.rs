@@ -868,8 +868,12 @@ pub(crate) fn age(seconds: f64) -> String {
     }
 }
 
-pub(crate) fn gb(bytes: u64) -> String {
-    format!("{:.1}GB", bytes as f64 / (1u64 << 30) as f64)
+pub(crate) fn memory_size(bytes: u64) -> String {
+    if bytes > 0 && bytes < crate::queue::GIB {
+        format!("{:.1}MiB", bytes as f64 / (1 << 20) as f64)
+    } else {
+        format!("{:.1}GiB", bytes as f64 / crate::queue::GIB as f64)
+    }
 }
 
 /// Prints the live signals, the jobs frozen according to the state file, and the next
@@ -887,9 +891,9 @@ pub fn status(policy: &Policy, rules: &Rules, state_dir: &Path) -> Result<(), St
     );
     println!(
         "swap        {} used, {} headroom, {} RAM",
-        gb(s.swap_used),
-        gb(s.headroom),
-        gb(s.ram)
+        memory_size(s.swap_used),
+        memory_size(s.headroom),
+        memory_size(s.ram)
     );
     println!(
         "memory      level {}%, pressure {:?}: {}",
@@ -916,7 +920,7 @@ pub fn status(policy: &Policy, rules: &Rules, state_dir: &Path) -> Result<(), St
                     println!(
                         "  group {:<7} {:>7}  frozen {} ago  {}",
                         r.pgid,
-                        gb(r.bytes),
+                        memory_size(r.bytes),
                         age(s.wall - r.frozen_at),
                         r.command
                     );
@@ -948,7 +952,7 @@ pub fn status(policy: &Policy, rules: &Rules, state_dir: &Path) -> Result<(), St
     if jobs.is_empty() {
         println!(
             "candidates  none of at least {} are visible to this user",
-            gb(policy.min_job_bytes)
+            memory_size(policy.min_job_bytes)
         );
     } else {
         let shown = jobs.len().min(5);
@@ -968,7 +972,7 @@ pub fn status(policy: &Policy, rules: &Rules, state_dir: &Path) -> Result<(), St
             println!(
                 "  {:<10} {:>8} {:>7}  {:<7} {:<8} {}",
                 tier,
-                gb(j.bytes),
+                memory_size(j.bytes),
                 age(s.wall - j.start_us as f64 / 1e6),
                 j.pgid,
                 j.uid,
@@ -994,8 +998,7 @@ fn alive(pid: i32) -> bool {
     sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// The queue as the daemon last wrote it: the learned cap, the memory in use, who is waiting
-/// and what is running.
+/// Use one daemon snapshot for the budget, reservations and waiting estimates.
 fn print_queue(state_dir: &Path, wall: f64) {
     println!();
     let queue = match broker::read_queue(state_dir) {
@@ -1022,22 +1025,44 @@ fn print_queue(state_dir: &Path, wall: f64) {
         );
         return;
     }
+    let reserved = queue
+        .running
+        .iter()
+        .try_fold(0u64, |sum, job| Some(sum.saturating_add(job.reserved?)));
     println!(
-        "queue       cap {} of {} RAM, {} in use; {} running, {} waiting",
-        gb(queue.cap),
-        gb(queue.ram),
-        gb(queue.used),
+        "queue       cap {} logical ({} RAM), {} running, {} waiting",
+        memory_size(queue.cap),
+        memory_size(queue.ram),
         queue.running.len(),
         queue.waiting.len()
     );
+    print!("budget      {} background", memory_size(queue.used));
+    if let Some(reserved) = reserved {
+        let total = queue.used.saturating_add(reserved);
+        let state = if total > queue.cap {
+            "over budget"
+        } else {
+            "remaining"
+        };
+        println!(
+            " + {} reserved, {} {state}",
+            memory_size(reserved),
+            memory_size(total.abs_diff(queue.cap))
+        );
+    } else {
+        println!(", reservations unavailable");
+    }
     for r in &queue.running {
         println!(
-            "  running   group {:<7} session {:<7} peak {:>7}  for {}  {}",
+            "  running   group {:<7} session {:<7} current {:>8}  peak {:>8}  reserved {:>8}  for {}  {}{}",
             r.pgid,
             r.session,
-            gb(r.peak),
+            r.current.map_or_else(|| "-".into(), memory_size),
+            memory_size(r.peak),
+            r.reserved.map_or_else(|| "-".into(), memory_size),
             age(wall - r.since),
-            r.label
+            r.label,
+            if r.stopped { "  [stopped member]" } else { "" }
         );
     }
     for w in &queue.waiting {
@@ -1050,11 +1075,12 @@ fn print_queue(state_dir: &Path, wall: f64) {
         } else {
             format!("  [{}]", w.reason)
         };
+        let estimate = if w.cold { "  [cold estimate]" } else { "" };
         println!(
-            "  waiting   #{:<3} session {:<7} needs {:>7}  for {}  {}{class}{reason}",
+            "  waiting   #{:<3} session {:<7} needs {:>8}  for {}  {}{class}{estimate}{reason}",
             w.position,
             w.session,
-            gb(w.need),
+            memory_size(w.need),
             age(wall - w.since),
             w.label
         );

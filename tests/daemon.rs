@@ -2757,7 +2757,7 @@ fn queue_status_lists_the_waiting_and_the_admitted() {
     );
     waiting.wait_said("position 2)");
     script.calm(3);
-    waiting.wait_said("position 1): memory over the cap");
+    waiting.wait_said("position 1): insufficient room under the cap");
     daemon.wait_samples(&log, 13);
     // The status file is written by a thread of its own, behind the sample that changed it.
     wait_until(
@@ -2787,13 +2787,21 @@ fn queue_status_lists_the_waiting_and_the_admitted() {
     assert!(queue.starts_with("queue       cap "), "{out}");
     assert!(queue.contains("1 running, 1 waiting"), "{queue}");
     assert!(
-        queue.contains("running   group") && queue.contains("alpha"),
+        queue.contains("background") && queue.contains("over budget"),
+        "{queue}"
+    );
+    assert!(
+        queue.lines().any(|l| l.contains("running   group")
+            && l.contains("alpha")
+            && l.contains("current")
+            && l.contains("reserved 1126.4GiB")),
         "{queue}"
     );
     assert!(
         queue.lines().any(|l| l.contains("waiting   #1")
             && l.contains("beta")
-            && l.contains("[memory over the cap")),
+            && l.contains("[cold estimate]")
+            && l.contains("[insufficient room under the cap")),
         "{queue}"
     );
     assert!(!Path::new(&ran).exists());
