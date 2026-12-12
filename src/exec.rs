@@ -9,6 +9,7 @@
 //! measures), at the caller's own priority: no nice, no QoS clamp. A clamp put admitted work
 //! on the efficiency cores and stretched its timers. A 20 ms sleep took 65–95 ms, a CPU
 //! loop took 1.5–2.8 times as long, and wall-clock-paced tests failed on an idle Mac.
+//! The child gets EOF on the caller's controlling terminal. Pipes and files pass through.
 //! The exit code is the command's: 128 plus the signal if it dies of one, 127 for a
 //! command that is missing, and 126 for a command that cannot run.
 //! `--run-timeout` begins after launch, pauses while the leader is stopped, and exits 124
@@ -214,14 +215,14 @@ fn queued_line(position: usize, need: u64, reason: WaitReason) -> String {
     let gib = |bytes| bytes as f64 / (1u64 << 30) as f64;
     match reason {
         WaitReason::Unspecified => format!(
-            "queued for memory (position {position}, needs {:.1} GB)",
+            "queued for memory (position {position}, needs {:.1} GiB)",
             gib(need)
         ),
         WaitReason::Tight | WaitReason::Frozen | WaitReason::Measuring => {
             format!("queued (position {position}): {reason}")
         }
         _ => format!(
-            "queued (position {position}): {reason}, needs {:.1} GB",
+            "queued (position {position}): {reason}, needs {:.1} GiB",
             gib(need)
         ),
     }
@@ -514,9 +515,31 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<(i32, Ins
     if rc != 0 {
         return Err(NotRun::of(rc));
     }
+    let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+    // SAFETY: both spawn objects are local to this call and destroyed after use.
+    let rc = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
+    if rc != 0 {
+        unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+        return Err(NotRun::of(rc));
+    }
     let outcome = (|| {
-        // SAFETY: `attr` is initialised; the signal sets are initialised before use.
+        // SAFETY: the spawn objects are initialised, the path is NUL-terminated and
+        // the signal sets are initialised before use.
         unsafe {
+            // The new process group is in the background on our controlling terminal.
+            // Reading it would stop the job with SIGTTIN. Only change the child's stdin.
+            if libc::tcgetpgrp(libc::STDIN_FILENO) != -1 {
+                let rc = libc::posix_spawn_file_actions_addopen(
+                    &mut actions,
+                    libc::STDIN_FILENO,
+                    c"/dev/null".as_ptr(),
+                    libc::O_RDONLY,
+                    0,
+                );
+                if rc != 0 {
+                    return Err(NotRun::of(rc));
+                }
+            }
             let mut default_signals: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut default_signals);
             // Rust ignores SIGPIPE, and an ignored signal stays ignored across exec.
@@ -544,7 +567,7 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<(i32, Ins
                 libc::posix_spawn(
                     &mut pid,
                     program.as_ptr(),
-                    std::ptr::null(),
+                    &actions,
                     &attr,
                     argv_ptrs.as_ptr(),
                     envp_ptrs.as_ptr(),
@@ -558,8 +581,11 @@ fn spawn(command: &[OsString], admission: Option<Admission>) -> Result<(i32, Ins
         }
         Err(NotRun::of(refused.unwrap_or(last)))
     })();
-    // SAFETY: `attr` was initialised above and is destroyed exactly once.
-    unsafe { libc::posix_spawnattr_destroy(&mut attr) };
+    // SAFETY: both objects were initialised above and are destroyed exactly once.
+    unsafe {
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attr);
+    }
     outcome
 }
 
@@ -1303,7 +1329,7 @@ mod tests {
             (
                 1,
                 WaitReason::Unspecified,
-                "queued for memory (position 1, needs 1.0 GB)",
+                "queued for memory (position 1, needs 1.0 GiB)",
             ),
             (1, WaitReason::Tight, "queued (position 1): memory is tight"),
             (
@@ -1319,7 +1345,7 @@ mod tests {
             (
                 2,
                 WaitReason::Behind,
-                "queued (position 2): behind another request, needs 1.0 GB",
+                "queued (position 2): behind another request, needs 1.0 GiB",
             ),
             (
                 1,
@@ -1328,7 +1354,7 @@ mod tests {
                     reserved: 8 * GIB,
                     cap: 48 * GIB,
                 },
-                "queued (position 1): memory over the cap (40.0 GB in use + 8.0 GB reserved of a 48.0 GB cap), needs 1.0 GB",
+                "queued (position 1): insufficient room under the cap (40.0 GiB background + 8.0 GiB reserved of a 48.0 GiB cap), needs 1.0 GiB",
             ),
         ] {
             assert_eq!(queued_line(position, GIB, reason), expected);

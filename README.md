@@ -79,7 +79,8 @@ flowchart TD
   five runs, plus a 10% margin.
 - **A brand-new job** gets the default: the larger of 4 GB and one eighth of
   60% of RAM (or of the current cap, if lower). On a 96 GB Mac that is about
-  7 GB. After its first run, membrake knows its real size.
+  7 GB. A successful run with a measured peak gives the next request a
+  size estimate.
 - **A new job name for a familiar command** (coding agents invent a new label
   for nearly every run) can borrow the history of the same command in the same
   repository, but only to *lower* its estimate below the default, never to
@@ -471,8 +472,14 @@ membrake exec --label "web types" -- tsc -p apps/web
 Queue commands must run once. `membrake exec` refuses an explicit watch request
 before asking the daemon for a turn: `--watch` (or `--watch=` anything but
 `false`), `-w` for `vitest` and `tsc`, `vitest watch` or `vitest dev`, and
-`cargo watch`. Plain `vitest` runs once outside an interactive terminal, so it is
-accepted; prefer `vitest run` anyway.
+`cargo watch`. Prefer `vitest run` over relying on terminal detection.
+
+Pass input to batch commands through a pipe or file. If standard input is
+the caller's controlling terminal, the new process group would stop on its
+first read (`SIGTTIN`). The launcher gives that child `/dev/null` as standard
+input instead. Standard output and error keep their original destinations.
+For a test server, keep its lifetime inside the test command or control it
+with a pipe.
 
 The command runs as it would anywhere else, at full speed (the caller's priority:
 no `nice`, no QoS clamp), in a process group of its own, with its output and its exit code
@@ -482,7 +489,7 @@ found or cannot be run, as in a shell). `SIGINT`, `SIGTERM` and `SIGHUP` sent to
 stderr whenever its place in the queue changes:
 
 ```text
-membrake: queued for memory (position 2, needs 1.0 GB)
+membrake: queued for memory (position 2, needs 1.0 GiB)
 ```
 
 `--run-timeout <DURATION>` takes a positive whole number with an optional `s`,
@@ -594,12 +601,21 @@ Requests waiting for the first run's measurement yield their turn. In calm
 memory, if a head without a learned runtime is waiting to fit and has waited
 less than 60 s, requests behind it that fit can start in queue order. A head
 with a learned runtime, or any head that has waited 60 s, gets EASY backfill
-protection: a request behind it can start only if it fits now and
-either its learned runtime, plus a margin of 25% or 250 ms (whichever is greater),
-puts its predicted completion before or at the head's earliest estimated start, or
-it has a learned peak and still fits under the cap alongside the head and the
-reservations still held at that start. Jobs with no learned runtime or past their
-expected end count as still held, and so do earlier backfills for the same head
+protection. When the scheduler can predict the head's start, a job behind it
+must fit now and meet one of these conditions.
+
+- Its learned runtime plus a margin of 25% or 250 ms (whichever is greater)
+  puts its predicted completion at or before the head's earliest start.
+- It has a measured size below the cold default or a size learned directly
+  for this command, and still fits under the cap alongside the head and
+  the reservations held at that start.
+- It has no memory or runtime history, has waited at least 60 seconds and
+  fits at its full estimate alongside the head and those reservations.
+  This exception requires a calm sample no more than 2.5 seconds old. Only
+  one job at a time can use it. A job with a large borrowed peak cannot.
+
+Jobs with no learned runtime or past their expected end count as still
+held, and so do earlier backfills for the same head
 unless their margined runtime finishes by then. That check uses the background
 memory measured now; if background use rises before the head's start, the head
 waits for the next completion.
@@ -652,7 +668,12 @@ available, including for profiles from before labels were part of the key. A
 repository or bare command profile is borrowed: it can lower a labeled job's
 memory reservation below the cold default but never raise it above. Its runtime
 is used as it is. The signature is the program name and up to two
-plain arguments, with directories stripped.
+plain arguments, with directories stripped. For repository-labelled Oxlint
+and Oxfmt commands targeting individual files with extensions, the profile
+can group runs across filenames and report formats. This works directly and
+through `bunx`. A different configuration or mode such as `--type-aware` or
+`--check` gets a different key. Whole-project runs, globs, nested config paths
+and unrecognised options retain the ordinary command signature.
 
 Each profile retains the largest memory peak from its
 five most recent successful observations, plus the longest successful runtime.
@@ -675,11 +696,23 @@ after a job-control pipeline's first process exits. A stopped member resets the
 admission's footprint plateau. Orphans reparented to launchd after the command
 leader exits fall outside the admission.
 
-`membrake status` shows the cap, measured background use, running jobs and
-current reservations, and waiting jobs' positions and reasons. It marks waiting
-CI jobs with `[ci]`. After more than ten minutes in the queue, a request still
-waiting while nothing runs is marked stalled and gets one warning per idle
-spell in the events log.
+`membrake status` shows the logical admission cap and the physical RAM
+separately. The budget line adds the rolling background estimate to the
+running jobs' current reservations and reports how much remains or how far
+over budget they are. A growing job can take the total over the cap.
+
+Each running row shows the latest footprint (`-` if unavailable), peak,
+and reservation. The footprint is already accounted for in the reservation.
+`[stopped member]` means a process in the job was stopped at the last
+observation, which prevents a flat footprint from shrinking the reservation.
+The frozen list only includes jobs held by the brake itself.
+
+Waiting rows show position, estimated need and reason. `[ci]` marks CI
+work. `[cold estimate]` includes commands with no measured size and those
+whose borrowed size reached the default. A job that fits now can still
+wait to protect the first request's start. After more than ten minutes in
+the queue, a request still waiting while nothing runs is marked stalled
+and gets one warning per idle spell in the events log.
 
 ### When the queue is unavailable
 
@@ -865,7 +898,7 @@ caller's CPU priority.
 wait more than 2 s; then it says where it is in line:
 
 ```text
-membrake: queued for memory (position 2, needs 3.1 GB)
+membrake: queued for memory (position 2, needs 3.1 GiB)
 ```
 
 `Ctrl-C` while waiting gives up the place; nothing ran. A command that reads
@@ -890,8 +923,8 @@ already short. The daemon's decisions are in `/var/log/membrake/events.log`.
   Watch `events.log` and `samples.tsv` and tell us what you see.
 - **A job in your own terminal** that membrake freezes is reported as
   `suspended` by your shell. When membrake resumes it, it carries on in the
-  background; type `fg` to bring it back to the foreground. Coding agents run
-  their commands without a terminal and are not affected.
+  background; type `fg` to bring it back to the foreground. Some coding agents
+  also allocate pseudo-terminals.
 - **Lifting the guard out of jetsam band 0** needs root (the LaunchDaemon). Run
   as a normal user, membrake can only request it.
 - It acts on what it can see: as a normal user, only that user's jobs.

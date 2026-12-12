@@ -12,7 +12,8 @@
 //!                    ERROR    <text>
 //! ```
 //!
-//! Reasons are `tight`, `frozen`, `behind`, or `cap` followed by used, reserved and cap bytes.
+//! Reasons are `tight`, `frozen`, `behind` (optionally `measuring`, `protected` or `capacity`),
+//! or `cap` followed by used, reserved and cap bytes.
 //! A three-field `QUEUED` from an older daemon has an unspecified reason, and its CPU reason
 //! (`behind` followed by `cpu`) reads as `behind`. The third field of `DONE` once carried CPU
 //! time; it is sent as 0 and ignored, so clients and daemons of either age still agree.
@@ -103,11 +104,70 @@ pub fn command_signature(argv: &[OsString]) -> String {
     sanitize(&words.join(" "), MAX_LABEL)
 }
 
+/// Keep scoped Oxc runs separate from whole-project runs. Only fold explicit files
+/// and familiar flags. An unrecognised option's argument could look like a file.
+fn scoped_oxc(argv: &[OsString]) -> Option<String> {
+    let (program, args) = argv.split_first()?;
+    let mut tool = Path::new(program).file_name()?.to_str()?;
+    let mut args = args.iter();
+    if tool == "bunx" {
+        tool = args.next()?.to_str()?;
+    }
+    if !matches!(tool, "oxlint" | "oxfmt") {
+        return None;
+    }
+    let mut key = vec![tool, "[files]"];
+    let mut files = false;
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str()?;
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match (tool, flag) {
+            (_, "-c" | "--config") => {
+                let config = value.or_else(|| args.next()?.to_str())?;
+                let config = config.strip_prefix("./").unwrap_or(config);
+                // Don't publish directories or merge distinct paths by basename.
+                if config.is_empty() || config.contains('/') || config.contains(char::is_whitespace)
+                {
+                    return None;
+                }
+                key.extend(["-c", config]);
+            }
+            ("oxlint", "-f" | "--format") => {
+                value.or_else(|| args.next()?.to_str())?;
+            }
+            ("oxlint", "--deny-warnings" | "--quiet") | ("oxfmt", "--write") => {}
+            ("oxlint", "--type-aware" | "--type-check" | "--fix") | ("oxfmt", "--check") => {
+                key.push(flag)
+            }
+            _ if arg.starts_with('-')
+                || arg.ends_with('/')
+                || arg.contains(['*', '?', '[', '{'])
+                || Path::new(arg).extension().is_none() =>
+            {
+                return None;
+            }
+            _ => files = true,
+        }
+    }
+    let key = key.join(" ");
+    (files && key.len() <= MAX_LABEL && key.is_ascii() && !key.contains(char::is_control))
+        .then_some(key)
+}
+
+fn repository(label: &str) -> Option<&str> {
+    let (repo, _) = label.split_once(": ")?;
+    (!repo.is_empty() && !repo.contains('?')).then_some(repo)
+}
+
 /// The label is an additional part of the key. A length prefix makes the boundary
 /// unambiguous even when a display label contains punctuation.
 pub fn signature(argv: &[OsString], label: Option<&str>) -> String {
-    let command = command_signature(argv);
     let label = label.map_or_else(String::new, |label| sanitize(label, MAX_LABEL));
+    let command = repository(&label)
+        .and_then(|_| scoped_oxc(argv))
+        .unwrap_or_else(|| command_signature(argv));
     if label.is_empty() {
         command
     } else {
@@ -145,9 +205,7 @@ pub(crate) fn repository_signature<'a>(signature: &str, buffer: &'a mut [u8]) ->
     use std::io::Write as _;
     let (label, command) = labeled_signature(signature)?;
     // A question mark can be a sanitization replacement. Sharing could join two repositories.
-    let (repo, _) = label
-        .split_once(": ")
-        .filter(|(repo, _)| !repo.is_empty() && !repo.contains('?'))?;
+    let repo = repository(label)?;
     // Wire keys are trimmed. A leading space reserves this namespace for sizes.tsv.
     let len = buffer.len();
     let mut rest = &mut *buffer;
@@ -324,6 +382,8 @@ impl Reply {
                     WaitReason::Behind => line.push_str("\tbehind"),
                     // Older clients read "behind" and stay queued.
                     WaitReason::Measuring => line.push_str("\tbehind\tmeasuring"),
+                    WaitReason::Protected => line.push_str("\tbehind\tprotected"),
+                    WaitReason::Capacity => line.push_str("\tbehind\tcapacity"),
                     WaitReason::Cap {
                         used,
                         reserved,
@@ -353,6 +413,8 @@ impl Reply {
                     Some("frozen") => WaitReason::Frozen,
                     Some("behind") => match fields.next() {
                         Some("measuring") => WaitReason::Measuring,
+                        Some("protected") => WaitReason::Protected,
+                        Some("capacity") => WaitReason::Capacity,
                         _ => WaitReason::Behind,
                     },
                     Some("cap") => WaitReason::Cap {
@@ -411,6 +473,58 @@ mod tests {
             signature(&first, Some("browser tests"))
         );
         assert_ne!(signature(&first, None), signature(&second, None));
+    }
+
+    #[test]
+    fn scoped_oxc_commands_borrow_memory_and_runtime_across_changed_files() {
+        let mut sizes = crate::sizes::Sizes::default();
+        let key = |label, words: &[&str]| signature(&argv(words), Some(label));
+        let first = key(
+            "repo: lint",
+            &[
+                "oxlint",
+                "-c",
+                "oxlint.config.ts",
+                "--deny-warnings",
+                "a.ts",
+            ],
+        );
+        sizes.record_usage(&first, 100, Some(3000));
+        let next = key(
+            "repo: receipt",
+            &[
+                "bunx",
+                "oxlint",
+                "--config=oxlint.config.ts",
+                "-f",
+                "unix",
+                "b.ts",
+            ],
+        );
+        let demand = sizes.demand(&next);
+        assert_eq!((demand.bytes, demand.runtime_ms), (Some(100), Some(3000)));
+        assert!(demand.borrowed);
+        sizes.record(&next, 200);
+        assert_eq!(sizes.get(&first), Some(100));
+
+        let format = key("repo: format", &["bunx", "oxfmt", "a.ts"]);
+        sizes.record(&format, 20);
+        assert_eq!(
+            sizes.get(&key("repo: more", &["oxfmt", "src/b.ts"])),
+            Some(20)
+        );
+        assert_eq!(sizes.get(&key("other: more", &["oxfmt", "src/b.ts"])), None);
+        for args in [
+            &["oxlint", "-c", "oxlint.config.ts", "--format", "json"][..],
+            &["oxlint", "-c", "other.ts", "b.ts"],
+            &["oxlint", "-c", "oxlint.config.ts", "--type-aware", "b.ts"],
+            &["oxfmt", "."],
+            &["oxfmt", "src/**/*.ts"],
+            &["oxfmt", "--check", "b.ts"],
+            &["oxfmt", "--stdin-filepath", "b.ts"],
+        ] {
+            assert_eq!(sizes.get(&key("repo: other", args)), None, "{args:?}");
+        }
     }
 
     /// Every string a client sends is made printable and bounded, so it cannot forge a
@@ -533,6 +647,8 @@ mod tests {
             WaitReason::Frozen,
             WaitReason::Behind,
             WaitReason::Measuring,
+            WaitReason::Protected,
+            WaitReason::Capacity,
             WaitReason::Cap {
                 used: 40 * (1 << 30),
                 reserved: 8 * (1 << 30),

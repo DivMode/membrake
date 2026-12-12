@@ -264,6 +264,8 @@ pub struct Running {
     /// at or over the cap holds new work back as an exclusive admission does.
     resumed: bool,
     backfill_for: Option<Id>,
+    /// An unprofiled job allowed to share a protected head's predicted start.
+    probing: bool,
     runtime_ms: Option<u64>,
     /// Its process group, once the client has said and the daemon has checked.
     pub pgid: Option<i32>,
@@ -272,6 +274,7 @@ pub struct Running {
     pub leader_start_us: u64,
     /// The most memory its group has been seen to use.
     pub peak: u64,
+    stopped: bool,
     /// Recent footprint samples, including the last one at or before the window's start.
     footprints: VecDeque<Footprint>,
     /// The peak when the plateau first qualified for a lower admission charge.
@@ -291,20 +294,28 @@ fn backfill_end(now: f64, runtime_ms: u64) -> f64 {
     now + runtime + (runtime * 0.25).max(0.25)
 }
 
+fn protects_start(waited: f64, runtime_ms: Option<u64>) -> bool {
+    waited >= HEAD_PRIORITY_WAIT_SECONDS || runtime_ms.is_some()
+}
+
 fn peak_grew(baseline: u64, peak: u64) -> bool {
     // One twentieth is the maximum 5% increase from the window's starting peak.
     peak > baseline.saturating_add(baseline / 20)
 }
 
 impl Running {
+    fn current(&self, sample_time: f64) -> Option<u64> {
+        self.footprints
+            .back()
+            .filter(|sample| sample.time == sample_time)
+            .map(|sample| sample.bytes)
+    }
+
     /// Memory charged for admission. The brake ranks against `limit()`.
     fn reservation(&self, sample_time: f64) -> u64 {
         let measured = with_margin(self.peak);
         if self.plateau_peak.is_some()
-            && self
-                .footprints
-                .back()
-                .is_some_and(|sample| sample.time == sample_time)
+            && self.current(sample_time).is_some()
             && self.has_plateaued()
         {
             self.decayed_charge.map_or(measured, |d| d.min(measured))
@@ -375,6 +386,7 @@ impl Running {
     }
 
     fn restart_plateau(&mut self) {
+        self.stopped = true;
         self.plateau_peak = None;
         self.decayed_charge = None;
         self.decay_ref = None;
@@ -434,6 +446,8 @@ pub enum WaitReason {
         reserved: u64,
         cap: u64,
     },
+    Protected,
+    Capacity,
     Behind,
 }
 
@@ -445,6 +459,8 @@ impl std::fmt::Display for WaitReason {
             Self::Tight => f.write_str("memory is tight"),
             Self::Frozen => f.write_str("a job is frozen"),
             Self::Measuring => f.write_str("first run of this command is still being measured"),
+            Self::Protected => f.write_str("fits now but held for the first request"),
+            Self::Capacity => f.write_str("insufficient room under the cap"),
             Self::Behind => f.write_str("behind another request"),
             Self::Cap {
                 used,
@@ -452,7 +468,7 @@ impl std::fmt::Display for WaitReason {
                 cap,
             } => write!(
                 f,
-                "memory over the cap ({:.1} GB in use + {:.1} GB reserved of a {:.1} GB cap)",
+                "insufficient room under the cap ({:.1} GiB background + {:.1} GiB reserved of a {:.1} GiB cap)",
                 gib(used),
                 gib(reserved),
                 gib(cap)
@@ -468,6 +484,7 @@ pub struct Place {
     /// Counts from 1 in queue order.
     pub position: usize,
     pub need: u64,
+    pub cold: bool,
     pub reason: WaitReason,
     pub session: i32,
     pub since: f64,
@@ -486,8 +503,13 @@ pub struct Admitted {
     /// 0 until the client has said which group it runs as.
     pub pgid: i32,
     pub peak: u64,
-    /// How long it waited, seconds, and what it was expected to need when it was admitted.
+    /// Group footprint in the latest sample, if available.
+    pub current: Option<u64>,
+    /// At least one member was stopped at the last observation.
+    pub stopped: bool,
+    /// How long it waited, in seconds.
     pub waited: f64,
+    /// Current reservation charged for admission.
     pub need: u64,
     pub label: String,
     pub(crate) exclusive: Option<ExclusiveAdmission>,
@@ -705,10 +727,11 @@ impl Scheduler {
     /// The admission's groups are using `bytes` at engine time `now`, the sample's own
     /// time (the scheduler's clock has not moved to it yet when the broker measures).
     pub fn observe(&mut self, id: Id, bytes: u64, now: f64) {
-        if bytes == 0 {
-            return;
-        }
         if let Some(job) = self.running.iter_mut().find(|r| r.id == id) {
+            job.stopped = false;
+            if bytes == 0 {
+                return;
+            }
             let prev_time = job.footprints.back().map(|sample| sample.time);
             let decay_regrew = job
                 .decay_ref
@@ -955,6 +978,7 @@ impl Scheduler {
             place.id = w.id;
             let estimate = self.estimate(w, learned);
             place.need = estimate.need;
+            place.cold = estimate.cold;
             place.reason = if estimate.measuring {
                 WaitReason::Measuring
             } else {
@@ -976,20 +1000,28 @@ impl Scheduler {
             )
         });
         let mut head_seen = false;
+        let mut protected = false;
         for (index, place) in out.waiting.iter_mut().enumerate() {
             place.position = index + 1;
             let measuring = place.reason == WaitReason::Measuring;
             let behind = head_seen;
             head_seen |= !measuring;
+            let over_cap = self.cap.is_some() && !self.fits_memory(place.need, reserved);
             place.reason = if measuring {
                 WaitReason::Measuring
+            } else if behind && !self.tight && !self.frozen && over_cap {
+                // Only the head sends changing byte counters to its waiting client.
+                WaitReason::Capacity
+            } else if behind && protected {
+                WaitReason::Protected
             } else if behind {
                 WaitReason::Behind
             } else if self.tight {
                 WaitReason::Tight
             } else if self.frozen {
                 WaitReason::Frozen
-            } else if self.cap.is_some() && !self.fits_memory(place.need, reserved) {
+            } else if over_cap {
+                protected = protects_start(wall - place.since, place.runtime_ms);
                 WaitReason::Cap {
                     used: self.used,
                     reserved,
@@ -1007,6 +1039,8 @@ impl Scheduler {
             row.since = r.since;
             row.pgid = r.pgid.unwrap_or(0);
             row.peak = r.peak;
+            row.current = r.current(self.sample_time);
+            row.stopped = r.stopped;
             row.waited = r.waited;
             row.need = r.reservation(self.sample_time);
             row.label.clone_from(&r.label);
@@ -1056,9 +1090,8 @@ impl Scheduler {
         let attributable = self
             .running
             .iter()
-            .filter_map(|job| job.footprints.back())
-            .filter(|sample| sample.time == now)
-            .fold(0u64, |sum, sample| sum.saturating_add(sample.bytes));
+            .filter_map(|job| job.current(now))
+            .fold(0u64, u64::saturating_add);
         self.measured_background = measured_memory.saturating_sub(attributable);
         self.history.push(now, measured_memory);
         self.background.push(now, self.measured_background);
@@ -1143,20 +1176,24 @@ impl Scheduler {
             let fits = |need| self.fits_memory(need, reserved);
             let head_fits =
                 (!self.tight || self.below_freeze_minimum(estimate)) && fits(estimate.need);
-            let (at, estimate, backfill_for) =
+            let (at, estimate, backfill_for, probing) =
                 if self.running.is_empty() || exclusive.is_some() || head_fits {
-                    (head_at, estimate, None)
+                    (head_at, estimate, None, false)
                 } else {
                     // Protect a critical-path head (longest learned runtime in its class)
                     // with EASY backfill immediately; heads without a learned runtime allow
                     // opportunistic backfills for the first HEAD_PRIORITY_WAIT_SECONDS.
-                    let can_delay_head = wall - head.since < HEAD_PRIORITY_WAIT_SECONDS
-                        && estimate.demand.runtime_ms.is_none();
-                    let start = if self.tight || can_delay_head {
+                    let protected = protects_start(wall - head.since, estimate.demand.runtime_ms);
+                    let start = if self.tight || !protected {
                         None
                     } else {
                         self.earliest_start(head.id, estimate.need)
                     };
+                    // One aged job with no profile may use spare room alongside the head.
+                    // A borrowed heavy estimate capped at the same default is still known.
+                    let probe_available = start.is_some()
+                        && now - self.sample_time <= FRESH_SAMPLE_SECONDS
+                        && !self.running.iter().any(|job| job.probing);
                     let Some(backfill) = self
                         .waiting
                         .iter()
@@ -1170,18 +1207,21 @@ impl Scheduler {
                             {
                                 return None;
                             }
+                            let probing = probe_available
+                                && !candidate.demand.has_profile()
+                                && wall - job.since >= HEAD_PRIORITY_WAIT_SECONDS;
                             let can_backfill = if self.tight {
                                 // A large head has no start time while tight. Small jobs may
                                 // still use capacity available under the cap.
                                 self.below_freeze_minimum(candidate)
-                            } else if can_delay_head {
+                            } else if !protected {
                                 true
                             } else if let Some((start, reserved_at_start)) = start {
                                 candidate
                                     .demand
                                     .runtime_ms
                                     .is_some_and(|ms| backfill_end(now, ms) <= start)
-                                    || !candidate.cold
+                                    || (!candidate.cold || probing)
                                         && self.fits_memory(
                                             estimate.need.saturating_add(candidate.need),
                                             reserved_at_start,
@@ -1189,16 +1229,16 @@ impl Scheduler {
                             } else {
                                 self.fits_spare(head.id, estimate.need, candidate)
                             };
-                            can_backfill.then_some((at, job, candidate))
+                            can_backfill.then_some((at, job, candidate, probing))
                         })
-                        .min_by(|(_, a, ae), (_, b, be)| {
+                        .min_by(|(_, a, ae, _), (_, b, be, _)| {
                             waiting_priority_cmp(
                                 (a.class, a.since, ae.demand.runtime_ms, a.id),
                                 (b.class, b.since, be.demand.runtime_ms, b.id),
                                 wall,
                             )
                         })
-                        .map(|(at, _, candidate)| (at, candidate, Some(head.id)))
+                        .map(|(at, _, candidate, probing)| (at, candidate, Some(head.id), probing))
                     else {
                         break;
                     };
@@ -1207,6 +1247,7 @@ impl Scheduler {
             let job = self.run(at, estimate, wall, now);
             job.exclusive = exclusive;
             job.backfill_for = backfill_for;
+            job.probing = probing;
             out.push(job.id);
             reserved = reserved.saturating_add(job.need);
             if exclusive.is_some() {
@@ -1241,10 +1282,12 @@ impl Scheduler {
             exclusive: None,
             resumed: false,
             backfill_for: None,
+            probing: false,
             runtime_ms: demand.runtime_ms,
             pgid: None,
             leader_start_us: 0,
             peak: 0,
+            stopped: false,
             // Room for the baseline and a full window of one-second live samples.
             footprints: VecDeque::with_capacity(32),
             plateau_peak: None,
@@ -1279,6 +1322,8 @@ impl Scheduler {
         let since = (leader_start_us as f64 / 1e6).min(wall);
         let job = self.run(at, estimate, since, now - (wall - since));
         job.resumed = true;
+        // Reconnection cannot tell us whether a job was the previous daemon's probe.
+        job.probing = !estimate.demand.has_profile();
         job.pgid = Some(pgid);
         job.leader_start_us = leader_start_us;
         true
@@ -1612,6 +1657,10 @@ mod tests {
                 "frozen at {t} s"
             );
         }
+        let mut view = Snapshot::default();
+        q.snapshot(&learned, &mut view);
+        assert!(view.running[0].stopped);
+        assert!(view.waiting[0].cold);
         // Resumed and flat: 30 s of running readings are needed.
         for t in 51..80_u32 {
             q.observe(first, 20 * GIB, f64::from(t));
@@ -1624,6 +1673,8 @@ mod tests {
         }
         q.observe(first, 20 * GIB, 80.0);
         assert_eq!(step(&mut q, &sample(80.0), &learned), Some(sibling));
+        q.snapshot(&learned, &mut view);
+        assert!(!view.running[0].stopped);
     }
 
     #[test]
@@ -1849,6 +1900,12 @@ mod tests {
             assert!(out.is_empty());
         }
         assert_eq!(q.reserved(), 2 * with_margin(20 * GIB));
+        let mut view = Snapshot::default();
+        q.snapshot(&need, &mut view);
+        assert_eq!(view.running[0].current, Some(GIB));
+        assert_eq!(view.running[1].current, None, "last reading is stale");
+        assert_eq!(view.running[0].need, with_margin(20 * GIB));
+        assert!(!view.waiting[0].cold);
         q.release(ids[0]);
         assert_eq!(step(&mut q, &calm(51.0), &need), Some(ids[2]));
     }
@@ -2190,6 +2247,51 @@ mod tests {
     }
 
     #[test]
+    fn an_aged_unknown_can_backfill_alongside_ci_one_at_a_time_on_fresh_readings() {
+        let learned = |name: &str| match name {
+            "blocker" => Demand {
+                runtime_ms: Some(180_000),
+                ..memory(Some(18 * GIB))
+            },
+            "ci" => Demand {
+                runtime_ms: Some(300_000),
+                ..memory(Some(20 * GIB))
+            },
+            // A borrowed large peak is capped at the same 7.5 GiB as an unknown.
+            "heavy" => Demand {
+                borrowed: true,
+                ..memory(Some(15 * GIB))
+            },
+            _ => Demand::default(),
+        };
+        let mut q = Scheduler::new();
+        let wall = calm(0.0).wall;
+        let blocker = ask_at(&mut q, 1, "blocker", wall);
+        assert_eq!(step(&mut q, &calm(0.0), &learned), Some(blocker));
+        let ci = ask_ci_at(&mut q, 2, "ci", wall);
+        ask_at(&mut q, 3, "heavy", wall);
+        let first = ask_at(&mut q, 4, "first", wall);
+        let second = ask_at(&mut q, 5, "second", wall);
+
+        assert_eq!(step(&mut q, &calm(57.0), &learned), None, "too young");
+        let mut out = Vec::new();
+        q.admit_now(60.0, wall + 60.0, &learned, &mut out);
+        assert!(out.is_empty(), "stale sample");
+        // 32 + 19.8 + 7.5 fits now, but 32 + 22 + 7.5 would delay CI.
+        assert_eq!(step(&mut q, &at(63.0, 68), &learned), None);
+        // With 20 GiB background both would fit now and later, but only one may probe.
+        q.step(&calm(68.0), &learned, &mut out);
+        assert_eq!(out, [first]);
+        q.observe(first, GIB, 69.0);
+        assert_eq!(step(&mut q, &at(69.0, 79), &learned), None);
+        q.release(first);
+        assert_eq!(step(&mut q, &calm(70.0), &learned), Some(second));
+        q.release(blocker);
+        q.step(&calm(71.0), &learned, &mut out);
+        assert_eq!(out.first(), Some(&ci), "the probe did not delay CI");
+    }
+
+    #[test]
     fn easy_backfill_budgets_earlier_backfills_still_running_at_start() {
         // Test both a long first backfill (expected_end > start) and a margin-gap first
         // backfill (expected_end = 105 <= 110, but margined backfill_end = 115 > 110).
@@ -2464,6 +2566,7 @@ mod tests {
         let first = ask(&mut q, 1, "large");
         let head = ask(&mut q, 2, "head");
         let behind = ask(&mut q, 3, "small");
+        ask(&mut q, 4, "large");
         let need = |s: &str| {
             memory(Some(match s {
                 "large" => 30 * GIB,
@@ -2485,7 +2588,8 @@ mod tests {
                 cap: 60 * GIB,
             }
         );
-        assert_eq!(view.waiting[1].reason, WaitReason::Behind);
+        assert_eq!(view.waiting[1].reason, WaitReason::Protected);
+        assert_eq!(view.waiting[2].reason, WaitReason::Capacity);
         for (tight, frozen, reason) in [
             (true, false, WaitReason::Tight),
             (false, true, WaitReason::Frozen),
