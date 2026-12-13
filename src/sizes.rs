@@ -4,9 +4,12 @@
 //!
 //! The maximum memory peak from the five most recent successful observations is retained.
 //! An incomplete run can raise an existing memory peak without aging the samples.
-//! The table also keeps the longest successful runtime for backfill estimates. Files written
-//! when the queue also learned CPU demand still load; those columns are read past and written
-//! empty, so every column keeps its place.
+//! The runtime estimate for ordering and backfill is likewise the longest of the five most
+//! recent successful runtimes; only successful runs are recorded, so a failure never shortens
+//! it. The runtime column holds that estimate and a last column holds the recent runtimes; a
+//! row from before that column loads its single runtime as one sample. Files written when the
+//! queue also learned CPU demand still load; those columns are read past and written empty, so
+//! every column keeps its place.
 
 use crate::wire::{self, MAX_SIGNATURE};
 use std::collections::HashMap;
@@ -78,7 +81,7 @@ struct Entry {
     /// A higher peak from an incomplete run, and how many successful samples can still replace it.
     raised_peak: Option<(u64, usize)>,
     seen: u32,
-    runtime_ms: Option<u64>,
+    runtime_ms: Peaks<u64>,
     /// When it was last observed, as a count of the observations since the table began.
     stamp: u64,
 }
@@ -121,7 +124,8 @@ impl Sizes {
                     let remaining = remaining.parse::<usize>().ok()?;
                     (peak > 0 && (1..=RECENT).contains(&remaining)).then_some((peak, remaining))
                 });
-                (memory.max().is_some() || runtime_ms.is_some()).then_some((
+                let runtime_ms = Peaks::load(runtime_ms, f.next());
+                (memory.max().is_some() || runtime_ms.max().is_some()).then_some((
                     signature,
                     memory,
                     raised_peak,
@@ -160,15 +164,17 @@ impl Sizes {
                 use std::fmt::Write as _;
                 // The empty column is where learned CPU demand was.
                 let mut line = format!("{s}\t{}\t{}\t\t", e.memory_peak().unwrap_or(0), e.seen);
-                if let Some(ms) = e.runtime_ms {
+                if let Some(ms) = e.runtime_ms.max() {
                     let _ = write!(line, "{ms}");
                 }
                 e.memory.append(&mut line);
-                // Where the recent CPU peaks were.
-                line.push('\t');
+                // Where the recent CPU peaks were, then the raised peak, written empty when
+                // there is none so the recent runtimes keep the last column.
+                line.push_str("\t\t");
                 if let Some((peak, remaining)) = e.raised_peak {
-                    let _ = write!(line, "\t{peak},{remaining}");
+                    let _ = write!(line, "{peak},{remaining}");
                 }
+                e.runtime_ms.append(&mut line);
                 line.push('\n');
                 line
             })
@@ -195,7 +201,7 @@ impl Sizes {
         };
         entry.map_or(Demand::default(), |e| Demand {
             bytes: e.memory_peak(),
-            runtime_ms: e.runtime_ms,
+            runtime_ms: e.runtime_ms.max(),
             borrowed,
         })
     }
@@ -207,6 +213,8 @@ impl Sizes {
     }
 
     pub(crate) fn record_usage(&mut self, signature: &str, peak: u64, runtime_ms: Option<u64>) {
+        // A zero runtime says nothing, as the file has always read it.
+        let runtime_ms = runtime_ms.filter(|&ms| ms > 0);
         if (peak == 0 && runtime_ms.is_none()) || signature.is_empty() {
             return;
         }
@@ -250,7 +258,9 @@ impl Sizes {
                     });
                 }
                 e.seen = e.seen.saturating_add(1);
-                e.runtime_ms = e.runtime_ms.max(runtime_ms);
+                if let Some(ms) = runtime_ms {
+                    e.runtime_ms.record(ms);
+                }
                 e.stamp = stamp;
             }
             None => {
@@ -260,7 +270,7 @@ impl Sizes {
                         memory: Peaks::load((peak > 0).then_some(peak), None),
                         raised_peak: None,
                         seen: 1,
-                        runtime_ms,
+                        runtime_ms: Peaks::load(runtime_ms, None),
                         stamp,
                     },
                 );
@@ -327,6 +337,58 @@ mod tests {
         assert_eq!(sizes.get("tsc"), Some(30 * GIB));
         sizes.record("tsc", 10 * GIB);
         assert_eq!(sizes.get("tsc"), Some(10 * GIB));
+    }
+
+    /// The runtime estimate follows recent successful runs: a slow outlier stays through a
+    /// restart, then ages out after five newer runs. A raised peak or a memory-only
+    /// observation leaves the runtime window alone; that the broker records no runtime for a
+    /// run that did not succeed is covered in broker.rs.
+    #[test]
+    fn the_longest_of_five_recent_runtimes_survives_restart_then_ages_out() {
+        let runtime = |sizes: &Sizes| sizes.demand("gate").runtime_ms;
+        let mut sizes = Sizes::default();
+        sizes.record_usage("gate", GIB, Some(327_000));
+        for _ in 0..4 {
+            sizes.record_usage("gate", GIB, Some(158_000));
+        }
+        // An incomplete run reaches the table only as a raised peak.
+        assert!(sizes.raise_peak("gate", 2 * GIB));
+        assert_eq!(runtime(&sizes), Some(327_000));
+        let (mut sizes, skipped) = Sizes::parse(&sizes.render());
+        assert_eq!(skipped, 0);
+        assert_eq!(runtime(&sizes), Some(327_000));
+        sizes.record_usage("gate", GIB, Some(158_000));
+        assert_eq!(runtime(&sizes), Some(158_000));
+        // A memory-only observation leaves the runtime window where it was.
+        sizes.record("gate", GIB);
+        assert_eq!(
+            sizes.render().lines().next().unwrap().split('\t').nth(8),
+            Some("158000,158000,158000,158000,158000")
+        );
+    }
+
+    /// A row written before the recent-runtimes column loads its one runtime as one sample,
+    /// which the next five runtimes replace; the extended row round-trips unchanged.
+    #[test]
+    fn an_older_rows_runtime_becomes_one_sample_and_the_new_row_round_trips() {
+        let old = "gate\t2147483648\t3\t\t404000\t2147483648\t\t3221225472,2\n";
+        let (mut sizes, skipped) = Sizes::parse(old);
+        assert_eq!(skipped, 0);
+        assert_eq!(sizes.demand("gate").runtime_ms, Some(404_000));
+        assert_eq!(sizes.get("gate"), Some(3 * GIB));
+        for _ in 0..4 {
+            sizes.record_usage("gate", 2 * GIB, Some(245_000));
+        }
+        assert_eq!(sizes.demand("gate").runtime_ms, Some(404_000));
+        let text = sizes.render();
+        assert_eq!(
+            text.lines().next().unwrap().split('\t').nth(8),
+            Some("404000,245000,245000,245000,245000")
+        );
+        let (mut again, skipped) = Sizes::parse(&text);
+        assert_eq!((skipped, again.render()), (0, text));
+        again.record_usage("gate", 2 * GIB, Some(245_000));
+        assert_eq!(again.demand("gate").runtime_ms, Some(245_000));
     }
 
     #[test]
