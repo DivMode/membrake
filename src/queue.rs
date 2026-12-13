@@ -223,6 +223,25 @@ pub struct Waiting {
     /// Wall-clock seconds when it asked.
     pub since: f64,
     stalled: bool,
+    /// Where its wait has gone, up to `accounted` (wall-clock seconds).
+    wait: WaitTimes,
+    accounted: f64,
+    /// The reason given at the latest admission decision: it holds until the next one.
+    reason: WaitReason,
+    /// Its need at that decision.
+    reason_need: u64,
+}
+
+impl Waiting {
+    /// Charges the time since the last decision to the reason that decision gave, then holds
+    /// `reason` from `wall` on.
+    fn account(&mut self, wall: f64, reason: WaitReason, need: u64) {
+        self.wait
+            .add(self.reason, wall - self.accounted, self.reason_need);
+        self.accounted = self.accounted.max(wall);
+        self.reason = reason;
+        self.reason_need = need;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,6 +275,8 @@ pub struct Running {
     pub admitted: f64,
     /// How long it waited, seconds.
     pub waited: f64,
+    /// Where that wait went.
+    pub wait: WaitTimes,
     /// Reservation at admission, also the limit used to identify unexpected growth.
     pub need: u64,
     cold: bool,
@@ -477,6 +498,100 @@ impl std::fmt::Display for WaitReason {
     }
 }
 
+/// Where a request's wait went: seconds under each reason it was given, as the queue
+/// explained them to its client. The seconds add up to the whole wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WaitTimes {
+    /// First in line, with no room for it under the cap.
+    pub first_without_room: f64,
+    /// The most memory it lacked while first in line: background, reservations and its own
+    /// need, less the cap.
+    pub most_short: u64,
+    /// Behind another request, and with no room for it either.
+    pub behind_without_room: f64,
+    /// It fitted, but was held to protect the first request's start.
+    pub held_for_first: f64,
+    /// Behind another request while there was room for it.
+    pub behind: f64,
+    pub tight: f64,
+    pub frozen: f64,
+    pub measuring: f64,
+    /// Before any reason was given: no reading yet, or between arrival and the first decision.
+    pub unexplained: f64,
+}
+
+impl WaitTimes {
+    /// Charges `seconds` to `reason`, given to a request that needs `need` bytes.
+    pub(crate) fn add(&mut self, reason: WaitReason, seconds: f64, need: u64) {
+        let bucket = match reason {
+            WaitReason::Cap { .. } => &mut self.first_without_room,
+            WaitReason::Capacity => &mut self.behind_without_room,
+            WaitReason::Protected => &mut self.held_for_first,
+            WaitReason::Behind => &mut self.behind,
+            WaitReason::Tight => &mut self.tight,
+            WaitReason::Frozen => &mut self.frozen,
+            WaitReason::Measuring => &mut self.measuring,
+            WaitReason::Unspecified => &mut self.unexplained,
+        };
+        *bucket += seconds.max(0.0);
+        if let WaitReason::Cap {
+            used,
+            reserved,
+            cap,
+        } = reason
+        {
+            let short = used
+                .saturating_add(reserved)
+                .saturating_add(need)
+                .saturating_sub(cap);
+            self.most_short = self.most_short.max(short);
+        }
+    }
+}
+
+/// The parts of a wait that lasted at least a second, in one fixed order so that lines can be
+/// compared, then the shorter parts together. Nothing is written for a wait under a second.
+impl std::fmt::Display for WaitTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shorter = 0.0;
+        let parts = [
+            (self.first_without_room, "first in line without room"),
+            (self.behind_without_room, "behind without room"),
+            (self.held_for_first, "fitted but held for the first request"),
+            (self.behind, "behind another request"),
+            (self.tight, "memory tight"),
+            (self.frozen, "a job frozen"),
+            (self.measuring, "first run being measured"),
+            (self.unexplained, "not yet explained"),
+        ];
+        let mut first = true;
+        for (seconds, what) in parts {
+            if seconds < 1.0 {
+                shorter += seconds;
+                continue;
+            }
+            f.write_str(if first { "" } else { ", " })?;
+            write!(f, "{seconds:.0}s {what}")?;
+            if first && self.first_without_room >= 1.0 && self.most_short > 0 {
+                write!(
+                    f,
+                    " (short by up to {:.1} GiB)",
+                    self.most_short as f64 / GIB as f64
+                )?;
+            }
+            first = false;
+        }
+        if shorter >= 1.0 {
+            f.write_str(if first { "" } else { ", " })?;
+            write!(
+                f,
+                "{shorter:.0}s under reasons that each lasted under a second"
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// A request waiting for its turn, as it is shown to the world.
 #[derive(Default)]
 pub struct Place {
@@ -509,6 +624,8 @@ pub struct Admitted {
     pub stopped: bool,
     /// How long it waited, in seconds.
     pub waited: f64,
+    /// Where that wait went.
+    pub wait: WaitTimes,
     /// Current reservation charged for admission.
     pub need: u64,
     pub label: String,
@@ -596,6 +713,18 @@ pub struct Scheduler {
     exclusive_turn: Option<(Id, f64)>,
     sample_time: f64,
     measured_background: u64,
+    /// Reused to put the waiting requests in admission order: (index, need, measuring,
+    /// learned runtime).
+    order: Vec<(usize, u64, bool, Option<u64>)>,
+}
+
+/// The requests met so far while explaining the queue in admission order.
+#[derive(Default)]
+struct Explainer {
+    /// A request that is not being measured has been met: it is first in line.
+    head_seen: bool,
+    /// The first in line protects its start from requests behind it that fit.
+    protected: bool,
 }
 
 impl Default for Scheduler {
@@ -629,6 +758,7 @@ impl Scheduler {
             exclusive_turn: None,
             sample_time: 0.0,
             measured_background: 0,
+            order: Vec::new(),
         }
     }
 
@@ -692,6 +822,10 @@ impl Scheduler {
                 class,
                 since: wall,
                 stalled: false,
+                wait: WaitTimes::default(),
+                accounted: wall,
+                reason: WaitReason::Unspecified,
+                reason_need: 0,
             },
         );
         self.next_id
@@ -999,37 +1133,18 @@ impl Scheduler {
                 wall,
             )
         });
-        let mut head_seen = false;
-        let mut protected = false;
+        let mut line = Explainer::default();
         for (index, place) in out.waiting.iter_mut().enumerate() {
             place.position = index + 1;
-            let measuring = place.reason == WaitReason::Measuring;
-            let behind = head_seen;
-            head_seen |= !measuring;
-            let over_cap = self.cap.is_some() && !self.fits_memory(place.need, reserved);
-            place.reason = if measuring {
-                WaitReason::Measuring
-            } else if behind && !self.tight && !self.frozen && over_cap {
-                // Only the head sends changing byte counters to its waiting client.
-                WaitReason::Capacity
-            } else if behind && protected {
-                WaitReason::Protected
-            } else if behind {
-                WaitReason::Behind
-            } else if self.tight {
-                WaitReason::Tight
-            } else if self.frozen {
-                WaitReason::Frozen
-            } else if over_cap {
-                protected = protects_start(wall - place.since, place.runtime_ms);
-                WaitReason::Cap {
-                    used: self.used,
-                    reserved,
-                    cap: out.cap,
-                }
-            } else {
-                WaitReason::Unspecified
-            };
+            place.reason = self.explain(
+                &mut line,
+                reserved,
+                wall,
+                place.reason == WaitReason::Measuring,
+                place.need,
+                place.since,
+                place.runtime_ms,
+            );
         }
 
         refit(&mut out.running, self.running.len());
@@ -1042,6 +1157,7 @@ impl Scheduler {
             row.current = r.current(self.sample_time);
             row.stopped = r.stopped;
             row.waited = r.waited;
+            row.wait = r.wait;
             row.need = r.reservation(self.sample_time);
             row.label.clone_from(&r.label);
             row.exclusive = r.exclusive;
@@ -1142,6 +1258,91 @@ impl Scheduler {
         learned: &dyn Fn(&str) -> Demand,
         out: &mut Vec<Id>,
     ) {
+        self.admit(now, wall, learned, out);
+        self.account_waits(wall, learned);
+    }
+
+    /// Why a request is still waiting, given the requests met before it in admission order
+    /// (`line`): what its client is told, and what its wait is charged to.
+    #[allow(clippy::too_many_arguments)]
+    fn explain(
+        &self,
+        line: &mut Explainer,
+        reserved: u64,
+        wall: f64,
+        measuring: bool,
+        need: u64,
+        since: f64,
+        runtime_ms: Option<u64>,
+    ) -> WaitReason {
+        let behind = line.head_seen;
+        line.head_seen |= !measuring;
+        let over_cap = self.cap.is_some() && !self.fits_memory(need, reserved);
+        if measuring {
+            WaitReason::Measuring
+        } else if behind && !self.tight && !self.frozen && over_cap {
+            // Only the head sends changing byte counters to its waiting client.
+            WaitReason::Capacity
+        } else if behind && line.protected {
+            WaitReason::Protected
+        } else if behind {
+            WaitReason::Behind
+        } else if self.tight {
+            WaitReason::Tight
+        } else if self.frozen {
+            WaitReason::Frozen
+        } else if over_cap {
+            line.protected = protects_start(wall - since, runtime_ms);
+            WaitReason::Cap {
+                used: self.used,
+                reserved,
+                cap: self.cap.unwrap_or(0),
+            }
+        } else {
+            WaitReason::Unspecified
+        }
+    }
+
+    /// Charges each waiting request's time since the last decision to the reason that
+    /// decision gave it, and records the reason this one gives. Allocates only when the
+    /// queue is longer than it has been.
+    fn account_waits(&mut self, wall: f64, learned: &dyn Fn(&str) -> Demand) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let reserved = self.reserved();
+        let mut order = std::mem::take(&mut self.order);
+        order.clear();
+        for (at, job) in self.waiting.iter().enumerate() {
+            let estimate = self.estimate(job, learned);
+            order.push((
+                at,
+                estimate.need,
+                estimate.measuring,
+                estimate.demand.runtime_ms,
+            ));
+        }
+        let waiting = &self.waiting;
+        order.sort_unstable_by(|a, b| {
+            let (x, y) = (&waiting[a.0], &waiting[b.0]);
+            waiting_priority_cmp(
+                (x.class, x.since, a.3, x.id),
+                (y.class, y.since, b.3, y.id),
+                wall,
+            )
+        });
+        let mut line = Explainer::default();
+        for &(at, need, measuring, runtime_ms) in &order {
+            let since = self.waiting[at].since;
+            let reason = self.explain(
+                &mut line, reserved, wall, measuring, need, since, runtime_ms,
+            );
+            self.waiting[at].account(wall, reason, need);
+        }
+        self.order = order;
+    }
+
+    fn admit(&mut self, now: f64, wall: f64, learned: &dyn Fn(&str) -> Demand, out: &mut Vec<Id>) {
         out.clear();
         self.now = now;
         self.wall = wall;
@@ -1263,7 +1464,8 @@ impl Scheduler {
         let Estimate {
             need, demand, cold, ..
         } = estimate;
-        let w = self.waiting.remove(at);
+        let mut w = self.waiting.remove(at);
+        w.account(wall, WaitReason::Unspecified, 0);
         if self.running.is_empty() {
             for job in &mut self.waiting {
                 job.stalled = false;
@@ -1277,6 +1479,7 @@ impl Scheduler {
             since: wall,
             admitted: now,
             waited: (wall - w.since).max(0.0),
+            wait: w.wait,
             need,
             cold,
             exclusive: None,
@@ -2521,6 +2724,11 @@ mod tests {
         q.admit_now(0.1, 0.1, &unknown, &mut out);
         assert_eq!(out, [second], "no sample between request and admission");
         assert_eq!(q.running()[1].admitted, 0.1);
+        assert_eq!(
+            q.running()[1].wait.to_string(),
+            "",
+            "an admission on arrival has no wait to explain"
+        );
         ask(&mut q, 3, "large");
         let large = |_: &str| memory(Some(60 * GIB));
         q.admit_now(PROBE_AFTER + 1.0, 61.0, &large, &mut out);
@@ -2608,6 +2816,92 @@ mod tests {
             assert_eq!(view.waiting[0].reason, reason);
             assert_eq!(view.waiting[1].reason, WaitReason::Behind);
         }
+    }
+
+    /// Each admitted request carries where its wait went, by the reason its client was given,
+    /// and the parts add up to the whole wait: the first in line without room, a request held
+    /// for it although it fitted, and one behind it without room either.
+    #[test]
+    fn an_admission_says_where_its_wait_went() {
+        let mut q = Scheduler::new();
+        let wall = calm(0.0).wall;
+        // CI goes first; then the longest learned runtime, which also makes the head protect
+        // its start from the moment it is first.
+        let first = ask_ci_at(&mut q, 1, "large", wall);
+        let head = ask_at(&mut q, 2, "head", wall);
+        let held = ask_at(&mut q, 3, "small", wall);
+        let last = ask_at(&mut q, 4, "big", wall);
+        let need = |s: &str| match s {
+            "large" | "big" => memory(Some(30 * GIB)),
+            "head" => Demand {
+                runtime_ms: Some(60_000),
+                ..memory(Some(31 * GIB))
+            },
+            _ => memory(Some(3 * GIB / 2)),
+        };
+        let mut out = Vec::new();
+        for t in 0..10 {
+            q.step(&calm(f64::from(t)), &need, &mut out);
+            assert_eq!(out, if t == 0 { vec![first] } else { vec![] }, "t = {t}");
+        }
+        q.release(first);
+        q.step(&calm(10.0), &need, &mut out);
+        assert_eq!(out, [head, held], "the head, then the request it held");
+
+        let wait = |id| q.running().iter().find(|r| r.id == id).unwrap().wait;
+        let short = (20 * GIB + with_margin(30 * GIB) + with_margin(31 * GIB)) - 60 * GIB;
+        assert_eq!(
+            wait(head),
+            WaitTimes {
+                first_without_room: 10.0,
+                most_short: short,
+                ..WaitTimes::default()
+            }
+        );
+        assert_eq!(
+            wait(head).to_string(),
+            "10s first in line without room (short by up to 27.1 GiB)"
+        );
+        assert_eq!(
+            wait(held),
+            WaitTimes {
+                held_for_first: 10.0,
+                ..WaitTimes::default()
+            }
+        );
+        assert_eq!(
+            wait(held).to_string(),
+            "10s fitted but held for the first request"
+        );
+        let behind = &q.waiting()[0];
+        assert_eq!(behind.id, last);
+        assert_eq!(behind.wait.behind_without_room, 10.0);
+        assert_eq!(
+            behind.reason,
+            WaitReason::Cap {
+                used: 20 * GIB,
+                reserved: with_margin(31 * GIB) + with_margin(3 * GIB / 2),
+                cap: 60 * GIB,
+            }
+        );
+    }
+
+    /// A wait made of reasons that each lasted under a second is still explained.
+    #[test]
+    fn a_wait_of_short_spells_is_still_explained() {
+        let mut wait = WaitTimes::default();
+        for reason in [WaitReason::Behind, WaitReason::Capacity, WaitReason::Tight] {
+            wait.add(reason, 0.7, GIB);
+        }
+        assert_eq!(
+            wait.to_string(),
+            "2s under reasons that each lasted under a second"
+        );
+        wait.add(WaitReason::Behind, 0.5, GIB);
+        assert_eq!(
+            wait.to_string(),
+            "1s behind another request, 1s under reasons that each lasted under a second"
+        );
     }
 
     #[test]
