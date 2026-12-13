@@ -676,7 +676,9 @@ through `bunx`. A different configuration or mode such as `--type-aware` or
 and unrecognised options retain the ordinary command signature.
 
 Each profile retains the largest memory peak from its
-five most recent successful observations, plus the longest successful runtime.
+five most recent successful observations, and the longest runtime from its five
+most recent successful runs, so a slow outlier ages out after five newer runs.
+Only successful runs record a runtime, so a failure never shortens the estimate.
 A run can only raise an existing memory estimate if it timed out, failed, was
 interrupted, or lacks an explicit clean completion. It leaves the sample window
 intact, and its higher peak ages out after five subsequent successful memory
@@ -685,7 +687,8 @@ using `wait4`. A run of at least three seconds that was sampled learns its
 footprint peak alone, because RSS also counts reclaimable and clean pages; a
 shorter or unsampled run learns the larger of its footprint peak and that RSS.
 Up to 1000 profiles live in `sizes.tsv`; files written when profiles also held
-CPU peaks still load, and those columns are ignored.
+CPU peaks still load, and those columns are ignored. A row written before the
+recent runtimes were kept loads its one runtime as a single sample.
 
 Each footprint sample sums the admitted command's own process group and live
 descendants in other groups. A group that is the root of another running
