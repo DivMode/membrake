@@ -325,6 +325,11 @@ fn peak_grew(baseline: u64, peak: u64) -> bool {
 }
 
 impl Running {
+    /// Most recent observation, even if this tick could not measure the group.
+    pub(crate) fn latest_footprint(&self) -> Option<u64> {
+        self.footprints.back().map(|sample| sample.bytes)
+    }
+
     fn current(&self, sample_time: f64) -> Option<u64> {
         self.footprints
             .back()
@@ -333,7 +338,7 @@ impl Running {
     }
 
     /// Memory charged for admission. The brake ranks against `limit()`.
-    fn reservation(&self, sample_time: f64) -> u64 {
+    pub(crate) fn reservation(&self, sample_time: f64) -> u64 {
         let measured = with_margin(self.peak);
         if self.plateau_peak.is_some()
             && self.current(sample_time).is_some()

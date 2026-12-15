@@ -135,6 +135,8 @@ const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
 pub struct Location {
     pub state_dir: PathBuf,
     pub log_dir: PathBuf,
+    /// Record the queue's admission budget and running reservations on each active tick.
+    pub queue_trace: bool,
     /// Log every decision and send no signals.
     pub dry_run: bool,
     /// Where `membrake exec` asks for its turn. None: no queue is served.
@@ -324,7 +326,7 @@ fn run_loop<S: SignalSource>(
     };
 
     // The recorder is optional: without it we keep braking, and each write retries.
-    let mut rec = Recorder::new(&location.log_dir);
+    let mut rec = Recorder::for_run(&location.log_dir, location.queue_trace);
     if let Err(e) = rec.ensure_open() {
         stderr_line(&format!(
             "cannot open the log directory {}: {e}; braking without a recorder and retrying on each write",
@@ -548,7 +550,10 @@ impl Runner {
         self.update_hold(s);
         if let Some(queue) = self.queue.as_mut() {
             queue.measure(s.time);
-            for (kind, text) in queue.schedule(s, step.tight, self.held, self.engine.policy()) {
+            let notes = queue.schedule(s, step.tight, self.held, self.engine.policy(), |sched| {
+                self.rec.queue_sample(s, sched);
+            });
+            for (kind, text) in notes {
                 self.events.push(Event::note(s.wall, kind, text));
             }
         }

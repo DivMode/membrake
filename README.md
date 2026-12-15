@@ -335,8 +335,9 @@ or killed, and is continued if it was frozen.
   only after it has resumed what a previous run froze.
 - All of a sample's signals go out before anything is logged. Everything the
   daemon writes for people goes through a bounded queue to a thread of its own:
-  events to a logger thread, `samples.tsv` to a thread that writes samples, and
-  the queue's `queue.tsv`, `sizes.tsv` and `cap.tsv` to a third. If a disk stalls what does
+  events to a logger thread, `samples.tsv` to a thread that writes samples,
+  the queue's `queue.tsv`, `sizes.tsv` and `cap.tsv` to a third, and the optional
+  queue trace to its own writer. If a disk stalls what does
   not fit is dropped and counted, and the count is logged when the thread
   catches up, so a stuck file never delays a freeze, a kill, a sample or a
   client, and holds up only the thread that writes it. A queue file that could
@@ -371,6 +372,23 @@ or killed, and is continued if it was frozen.
   columns (`wired`, `internal`, `external`, `comp_occ`, `comp_uncomp`,
   `comp_swapped`) in `samples.tsv`, and `membrake replay` runs a recording
   back through the policy, which is how the policy is tested.
+- `membrake run --queue-trace` adds `queue-trace.tsv` beside `samples.tsv`.
+  It writes one row after each queue sample with running or waiting requests.
+  The tab-separated header is `time`, `uptime`, `background`, `cap`, `running`.
+  The first two columns match the Unix time and engine uptime in `samples.tsv`
+  (seconds). The next two give the rolling background and cap used for admission
+  on that tick. All memory figures are bytes.
+
+  The last column holds one `id:session:need:footprint:charge` entry per running
+  job, separated by semicolons. It is empty when every request is waiting.
+  `id` is the daemon's request number: unique while the daemon runs, so it keeps
+  concurrent jobs of one session apart. `session` is the number in the
+  `events.log` admission line. `need` is the
+  original reservation, `footprint` the last observed usage (0 until measured),
+  and `charge` the current reservation used to decide what else fits. The trace
+  contains no labels or commands. Like `samples.tsv`, it rotates at 32 MiB and
+  keeps one previous file (`queue-trace.tsv.1`). At 300 bytes per row and one
+  sample per second, each file holds about 31 hours of active queue time.
 
 ## Compared with
 
@@ -443,6 +461,7 @@ membrake replay samples.tsv    # run a recording back through the policy
 | `--socket PATH` | `/var/run/membrake.sock` | Where [`membrake exec`](#queue-membrake-exec) asks for its turn (mode 0666) |
 | `exec --class ci` | — | Put waiting CI jobs ahead of other waiting jobs under the same memory cap |
 | `--log-dir DIR` | `/var/log/membrake` | `samples.tsv` and `events.log` (dry runs default to a `dry-run` subdirectory) |
+| `--queue-trace` | off | Record each running job's admission charge in `queue-trace.tsv` |
 | `--dry-run` | off | Decide and log, send nothing |
 
 The demo above is `membrake replay assets/simulated-crunch.tsv`: a simulated
