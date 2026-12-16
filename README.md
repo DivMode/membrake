@@ -714,6 +714,14 @@ wait to protect the first request's start. After more than ten minutes in
 the queue, a request still waiting while nothing runs is marked stalled
 and gets one warning per idle spell in the events log.
 
+A wait of two seconds or more ends with a line saying where it went, by the
+reasons the client was given, for example `membrake: admitted after 437s;
+waited 139s first in line without room (short by up to 37.5 GiB), 289s
+behind without room, 7s fitted but held for the first request`. The events
+log's `admit` line carries the same breakdown as the daemon counted it, and
+its `finished` line puts the learned peak beside the reservation it was
+charged.
+
 ### When the queue is unavailable
 
 A live daemon owns a lock on its socket's adjacent `.pid` file and publishes

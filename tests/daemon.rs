@@ -1657,6 +1657,31 @@ fn queue_a_client_waits_under_freeze_pressure_and_runs_when_it_is_calm() {
     assert_eq!(client.code(), Some(0));
     assert!(Path::new(&ran).exists(), "it ran once memory was calm");
     assert_eq!(client.said().matches("queued (position 1)").count(), 1);
+    // The client and the daemon both say where the wait went.
+    let said = client.said();
+    let started = said
+        .lines()
+        .find(|l| l.starts_with("membrake: admitted after "))
+        .unwrap_or_else(|| panic!("no admission line: {said}"));
+    assert!(started.contains("s memory tight"), "{started}");
+    wait_until("the admission line", 20, || {
+        events(&log).contains("queue admit tests ")
+    });
+    let admitted = events(&log);
+    let admitted = admitted
+        .lines()
+        .find(|l| l.contains("queue admit tests "))
+        .unwrap_or_else(|| panic!("no admission: {admitted}"));
+    assert!(
+        admitted.contains("; waited ") && admitted.contains("s memory tight"),
+        "{admitted}"
+    );
+    // The finish is logged once the daemon hears the command is done, after the client exits.
+    wait_until("the finish line with its reservation", 20, || {
+        events(&log)
+            .lines()
+            .any(|l| l.contains("tests finished after") && l.ends_with(" reserved"))
+    });
     assert!(daemon.terminate().success());
     let _ = fs::remove_dir_all(&dir);
 }

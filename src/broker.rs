@@ -153,8 +153,8 @@ impl Core {
         exit: Option<i32>,
         completion: Option<Completion>,
     ) -> Option<(Released, Option<Arc<Sizes>>)> {
-        let released = self.sched.release(id)?;
-        let table = match &released {
+        let mut released = self.sched.release(id)?;
+        let table = match &mut released {
             Released::Running(r) => {
                 // The sampled process-group footprint is the learned peak once the sampler
                 // has covered the run. `ru_maxrss` counts reclaimable and clean pages, so it only
@@ -166,6 +166,8 @@ impl Core {
                 } else {
                     r.peak.max(rss)
                 };
+                // The finish line reports the peak that was learned.
+                r.peak = peak;
                 let complete = exit == Some(0) && completion.is_some_and(|stats| stats.completed);
                 let changed = if complete {
                     let runtime = completion.map(|stats| stats.elapsed_ms);
@@ -209,10 +211,11 @@ fn released_note(released: &Released, exit: Option<i32>) -> String {
                 format!("exit {code}")
             });
             format!(
-                "{} finished after {} ({ending}), peak {}",
+                "{} finished after {} ({ending}), peak {} of {} reserved",
                 r.label,
                 age(wall - r.since),
-                memory_size(r.peak)
+                memory_size(r.peak),
+                memory_size(r.need)
             )
         }
     }
@@ -223,10 +226,11 @@ fn released_note(released: &Released, exit: Option<i32>) -> String {
 fn admission_notes(view: &Snapshot, admitted: &[Id], dry_run: bool, out: &mut Vec<Note>) {
     for id in admitted {
         if let Some(job) = view.running.iter().find(|r| r.id == *id) {
+            let wait = job.wait.to_string();
             out.push((
                 "queue",
                 format!(
-                    "{}admit {} (session {}) after {}: expects {}, {} background, {} cap{}",
+                    "{}admit {} (session {}) after {}: expects {}, {} background, {} cap{}{}{}",
                     if dry_run { "dry run, would " } else { "" },
                     job.label,
                     job.session,
@@ -237,6 +241,8 @@ fn admission_notes(view: &Snapshot, admitted: &[Id], dry_run: bool, out: &mut Ve
                     job.exclusive.map_or_else(String::new, |rule| {
                         format!("; exclusive memory turn: {}", rule.reason())
                     }),
+                    if wait.is_empty() { "" } else { "; waited " },
+                    wait,
                 ),
             ));
         }
@@ -2716,11 +2722,17 @@ mod tests {
         let spike_rss = 1 << 30;
         let id = admit(&mut core, "spiky");
         core.sched.observe(id, early_sample, 2.0);
-        let (_, table) = core
+        let (released, table) = core
             .release(id, Some(0), completion(short, spike_rss, true))
             .unwrap();
         assert!(table.is_some());
         assert_eq!(core.sizes.get("spiky"), Some(spike_rss));
+        // The finish line reports the peak that was learned, not the early sample.
+        assert!(
+            released_note(&released, Some(0)).contains("peak 1.0GiB of "),
+            "{}",
+            released_note(&released, Some(0))
+        );
 
         // An unsampled run learns the RSS, whether it completed or failed.
         let fallback_rss = 64 << 20;

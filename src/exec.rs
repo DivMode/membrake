@@ -30,7 +30,7 @@
 //! (nix-config issue 270: on 2026-11-11 such a search reached every process group).
 
 use crate::jobs;
-use crate::queue::{RequestClass, WaitReason};
+use crate::queue::{RequestClass, WaitReason, WaitTimes};
 use crate::wire::{self, Completion, Message, Reply};
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Read, Write};
@@ -210,6 +210,50 @@ impl Reconnect {
 /// A turn granted within this long is not worth a line.
 const QUIET: Duration = Duration::from_secs(2);
 
+/// Where this client's wait went, by the reasons the daemon gave it.
+struct Waited {
+    asked: Instant,
+    times: WaitTimes,
+    /// The latest reason and need, and since when they hold.
+    reason: WaitReason,
+    need: u64,
+    since: Instant,
+}
+
+impl Waited {
+    fn new() -> Self {
+        let asked = Instant::now();
+        Self {
+            asked,
+            times: WaitTimes::default(),
+            reason: WaitReason::Unspecified,
+            need: 0,
+            since: asked,
+        }
+    }
+
+    /// Charges the time since the last reason to it; `reason` holds from now on.
+    fn told(&mut self, reason: WaitReason, need: u64) {
+        let now = Instant::now();
+        self.times
+            .add(self.reason, (now - self.since).as_secs_f64(), self.need);
+        (self.reason, self.need, self.since) = (reason, need, now);
+    }
+
+    /// Once the turn is granted: the line saying where a wait of at least `QUIET` went.
+    fn admitted_line(&mut self) -> Option<String> {
+        self.told(WaitReason::Unspecified, 0);
+        let waited = self.asked.elapsed();
+        (waited >= QUIET).then(|| {
+            format!(
+                "admitted after {:.0}s; waited {}",
+                waited.as_secs_f64(),
+                self.times
+            )
+        })
+    }
+}
+
 /// The line printed whenever the position or reason changes, after `QUIET`.
 fn queued_line(position: usize, need: u64, reason: WaitReason) -> String {
     let gib = |bytes| bytes as f64 / (1u64 << 30) as f64;
@@ -240,12 +284,13 @@ fn connect_error(socket: &Path, e: &io::Error) -> String {
 
 /// Asks for a turn and waits for `GO`. Prints a line whenever the position changes. Gives up on
 /// a daemon that says nothing for too long: `FIRST_ANSWER` for the first line, `wire::SILENCE`
-/// after each line.
+/// after each line. Each reason the daemon gives is charged to `waited`.
 fn wait_for_turn(
     socket: &Path,
     request: &Message,
     liveness: &mut Liveness,
     reconnect: &mut Option<Reconnect>,
+    waited: &mut Waited,
 ) -> Result<UnixStream, Stopped> {
     let sig = PENDING.load(Ordering::SeqCst);
     if sig != 0 {
@@ -299,6 +344,7 @@ fn wait_for_turn(
                     *reconnect = None;
                     told = true;
                     position = Some((now, need, reason));
+                    waited.told(reason, need);
                 }
                 Some(Reply::Error(why))
                     if why == wire::TOO_MANY_CLIENTS || why == wire::NOT_SCHEDULING =>
@@ -1157,9 +1203,20 @@ pub fn run(args: Args) -> i32 {
     let mut reported = String::new();
     let mut backoff = Duration::from_millis(50);
     let mut reconnect = None;
+    let mut waited = Waited::new();
     loop {
-        let why = match wait_for_turn(&socket, &request, &mut liveness, &mut reconnect) {
+        let turn = wait_for_turn(
+            &socket,
+            &request,
+            &mut liveness,
+            &mut reconnect,
+            &mut waited,
+        );
+        let why = match turn {
             Ok(stream) => {
+                if let Some(line) = waited.admitted_line() {
+                    say(&line);
+                }
                 return run_command(
                     &command,
                     stream,
@@ -1183,6 +1240,8 @@ pub fn run(args: Args) -> i32 {
             }
             Err(Stopped::Signalled(sig)) => return 128 + sig,
         };
+        // Time without a daemon to give a reason is not charged to the last one it gave.
+        waited.told(WaitReason::Unspecified, 0);
         if let Some(retry) = &reconnect {
             if Instant::now() >= retry.deadline {
                 say(&format!("queue unavailable ({why}); command did not start"));
