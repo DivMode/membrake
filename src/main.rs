@@ -136,6 +136,9 @@ struct RunArgs {
     /// /var/log/membrake/dry-run with --dry-run]
     #[arg(long, value_name = "DIR")]
     log_dir: Option<PathBuf>,
+    /// Record per-session memory reservations in queue-trace.tsv on active queue samples
+    #[arg(long)]
+    queue_trace: bool,
     /// Run `/bin/sh -c CMD` on every freeze, resume and kill, with MEMBRAKE_EVENT,
     /// MEMBRAKE_PGID, MEMBRAKE_BYTES, MEMBRAKE_COMMAND and MEMBRAKE_UID set
     #[arg(long, value_name = "CMD")]
@@ -261,6 +264,7 @@ fn run(a: RunArgs, uid: u32, euid: u32) -> Result<(), String> {
         term_seconds,
         state_dir,
         log_dir,
+        queue_trace,
         on_event,
         socket,
         simulate,
@@ -291,6 +295,7 @@ fn run(a: RunArgs, uid: u32, euid: u32) -> Result<(), String> {
         state_dir,
         log_dir: log_dir
             .unwrap_or_else(|| PathBuf::from(if dry_run { DRY_RUN_LOG_DIR } else { LOG_DIR })),
+        queue_trace,
         dry_run,
         // A simulated run never reaches for the live daemon's socket.
         socket: socket.or_else(|| simulate.is_none().then(|| PathBuf::from(DEFAULT_SOCKET))),

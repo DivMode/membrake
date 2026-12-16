@@ -1,18 +1,18 @@
-//! The flight recorder: one TSV line per sample and a human-readable event log, both
-//! size-capped with one rotated generation. `replay` reads the TSV back through the engine.
+//! The flight recorder: samples, optional queue traces and a human-readable event log, each
+//! size-capped with one rotated generation. `replay` reads the samples back through the engine.
 //!
 //! Nothing here can stop the brake: every write is best effort, and a file that cannot be
 //! opened or reopened is retried on the next write. The sampling thread does no file work
-//! at all. Events go to a logger thread and samples to a thread of their own, each over a
+//! at all. Events, samples and queue traces go to separate threads, each over a
 //! bounded queue; when it is full (the disk is stuck, a terminal is not being read) the event
 //! or sample is dropped and counted, and the count is written when the thread catches up. The
-//! two are separate so that a file that blocks holds up only itself, and each thread does its
+//! threads are separate so that a file that blocks holds up only itself, and each does its
 //! own fsyncs. A gap in the samples means membrake itself was not running, or that the disk
 //! was too far behind to take them.
 
 use crate::engine::{Action, Engine, Policy, Step};
 use crate::jobs::{Job, one_line};
-use crate::queue::{Reservation, ReservationLimit};
+use crate::queue::{Reservation, ReservationLimit, Scheduler};
 use crate::signals::{self, Pressure, Signals, VmMemory};
 use crate::spool::Spool;
 use std::fmt::Write as _;
@@ -26,18 +26,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const SAMPLES_FILE: &str = "samples.tsv";
+const QUEUE_TRACE_FILE: &str = "queue-trace.tsv";
+const QUEUE_TRACE_HEADER: &str = "time\tuptime\tbackground\tcap\trunning\n";
 pub const EVENTS_FILE: &str = "events.log";
 const SAMPLES_CAP: u64 = 32 << 20;
 const EVENTS_CAP: u64 = 8 << 20;
 const SYNC_EVERY: Duration = Duration::from_secs(10);
-/// A problem with the samples file is said on stderr at most this often.
+/// A problem with either TSV file is said on stderr at most this often per file.
 const WARN_EVERY: Duration = Duration::from_secs(60);
 /// Events that may wait for the logger thread. Past this they are dropped. A burst of
 /// thousands of simultaneous launches is a queue note each, all forwarded in one tick (#31).
 const EVENT_QUEUE: usize = 16_384;
-/// Samples that may wait for the sample thread, and so the number of row buffers there are:
-/// at one a second, a disk that stalls for four minutes costs no sample. Past this a sample
-/// is dropped.
+/// Row buffers per TSV writer. At one a second, a disk that stalls for four minutes costs
+/// no sample. Past this a sample is dropped.
 const SAMPLE_QUEUE: usize = 256;
 
 /// `time` is the wall clock (for people); `uptime` is the engine's clock, which `replay`
@@ -236,72 +237,140 @@ fn log_events(inbox: &Receiver<Message>, mut events: Log, dropped: &AtomicU64, m
     idle(&mut events, dropped, mirror, &mut unsynced);
 }
 
-/// What the sampling thread says to the thread that writes the samples file.
-enum SampleMsg {
-    /// One finished row. The buffer goes back to the sampling thread once it is written.
-    Line(String),
+/// What the sampling thread says to either TSV writer.
+enum SampleMsg<T> {
+    /// One row. The buffer goes back to the sampling thread once it is written.
+    Line(T),
     /// Make what has been written durable, around the events queued so far.
     Sync,
     /// Answer once everything sent before this has been written and synced.
     Flush(mpsc::Sender<()>),
 }
 
-/// Starts the thread that writes the samples file. `events` is where it reports what it
-/// drops, and `give_back` where the row buffers go when they are written.
-fn spawn_samples(
-    mut samples: Log,
+/// Each TSV has its own spool and pool of reusable rows so a stalled trace can never
+/// cost a sample. The sampling thread keeps one row until the writer accepts it.
+struct Rows<T> {
+    spool: Spool<SampleMsg<T>>,
+    free: Receiver<T>,
+    spare: Option<T>,
+}
+
+impl<T: Send + 'static> Rows<T> {
+    fn record(&mut self, fill: impl FnOnce(&mut T)) {
+        let Some(mut row) = self.spare.take().or_else(|| self.free.try_recv().ok()) else {
+            return self.spool.count_dropped();
+        };
+        fill(&mut row);
+        if let Err(SampleMsg::Line(row)) = self.spool.offer(SampleMsg::Line(row)) {
+            self.spare = Some(row);
+        }
+    }
+
+    fn flush(&self, done: mpsc::Sender<()>, deadline: Instant) -> Sent {
+        send_by(|m| self.spool.try_send(m), SampleMsg::Flush(done), deadline)
+    }
+}
+
+fn spawn_rows<T: Send + 'static>(
+    name: &'static str,
+    what: &'static str,
+    dropped: &'static str,
+    mut log: Log,
     events: Option<SyncSender<Message>>,
-    give_back: SyncSender<String>,
-) -> io::Result<Spool<SampleMsg>> {
+    new_row: impl Fn() -> T,
+    mut append: impl FnMut(&mut Log, &T) -> io::Result<()> + Send + 'static,
+) -> io::Result<Rows<T>> {
+    let (give_back, free) = mpsc::sync_channel(SAMPLE_QUEUE + 1);
+    for _ in 1..SAMPLE_QUEUE {
+        let _ = give_back.try_send(new_row());
+    }
     let (mut last_sync, mut last_warned) = (Instant::now(), None::<Instant>);
-    Spool::spawn(
-        "membrake-samples",
+    let spool = Spool::spawn(
+        name,
         SAMPLE_QUEUE,
         move |row| match row {
-            SampleMsg::Line(mut line) => {
-                if let Err(e) = samples.append(line.as_bytes())
+            SampleMsg::Line(row) => {
+                if let Err(e) = append(&mut log, &row)
                     && last_warned.is_none_or(|at| at.elapsed() >= WARN_EVERY)
                 {
                     last_warned = Some(Instant::now());
                     // Not eprintln!: that panics when stderr is closed.
-                    let _ = writeln!(io::stderr(), "membrake: cannot record the sample: {e}");
+                    let _ = writeln!(io::stderr(), "membrake: cannot record the {what}: {e}");
                 }
-                line.clear();
-                let _ = give_back.try_send(line);
+                let _ = give_back.try_send(row);
                 if last_sync.elapsed() >= SYNC_EVERY {
                     last_sync = Instant::now();
-                    let _ = samples.sync();
+                    let _ = log.sync();
                 }
             }
             SampleMsg::Sync => {
-                let _ = samples.sync();
+                let _ = log.sync();
             }
             SampleMsg::Flush(done) => {
-                let _ = samples.sync();
+                let _ = log.sync();
                 let _ = done.send(());
             }
         },
         move |lost| {
             if let Some(events) = &events {
-                let text = format!(
-                    "{lost} sample(s) were dropped while the samples file was not keeping up"
-                );
+                let text = format!("{lost} {dropped}");
                 let _ = events.try_send(Message::Event(event_line(signals::wall(), "warn", &text)));
             }
         },
-    )
+    )?;
+    Ok(Rows {
+        spool,
+        free,
+        spare: Some(new_row()),
+    })
+}
+
+/// Only numbers cross to the writer. Neither labels nor process identities are needed.
+/// `id` keeps concurrent requests from one session apart.
+struct TraceJob {
+    id: u64,
+    session: i32,
+    need: u64,
+    footprint: u64,
+    charge: u64,
+}
+
+#[derive(Default)]
+struct TraceRow {
+    wall: f64,
+    time: f64,
+    background: u64,
+    cap: u64,
+    running: Vec<TraceJob>,
+}
+
+impl TraceRow {
+    fn format(&self, line: &mut String) {
+        line.clear();
+        let _ = write!(
+            line,
+            "{:.3}\t{:.3}\t{}\t{}\t",
+            self.wall, self.time, self.background, self.cap
+        );
+        for (i, job) in self.running.iter().enumerate() {
+            if i > 0 {
+                line.push(';');
+            }
+            let _ = write!(
+                line,
+                "{}:{}:{}:{}:{}",
+                job.id, job.session, job.need, job.footprint, job.charge
+            );
+        }
+        line.push('\n');
+    }
 }
 
 pub struct Recorder {
     dir: PathBuf,
     /// None if the thread could not be started: samples are then lost.
-    samples: Option<Spool<SampleMsg>>,
-    /// Row buffers the samples thread has written and handed back, so that a sample takes
-    /// one without allocating.
-    free: Receiver<String>,
-    /// The buffer the next row is formatted into; empty (no capacity) while the last one is
-    /// with the samples thread.
-    line: String,
+    samples: Option<Rows<String>>,
+    trace: Option<Rows<TraceRow>>,
     /// None if the thread could not be started: events are then lost.
     logger: Option<Logger>,
     /// Events have been queued since the last `sync_events`.
@@ -340,7 +409,19 @@ impl Recorder {
     /// Never fails: the files open on first use, on the threads that write them (see
     /// `ensure_open` to learn of a problem with the directory).
     pub fn new(dir: &Path) -> Recorder {
-        Recorder::with_caps(dir, SAMPLES_CAP, EVENTS_CAP)
+        Recorder::for_run(dir, false)
+    }
+
+    pub(crate) fn for_run(dir: &Path, queue_trace: bool) -> Recorder {
+        let mut rec = Recorder::with_caps(dir, SAMPLES_CAP, EVENTS_CAP);
+        if queue_trace && let Err(e) = rec.enable_queue_trace() {
+            rec.event(
+                signals::wall(),
+                "warn",
+                &format!("cannot start the queue trace writer: {e}"),
+            );
+        }
+        rec
     }
 
     /// `new`, then check the directory now so a problem is reported at start-up.
@@ -355,22 +436,20 @@ impl Recorder {
         // newsyslog cannot rotate while launchd holds it open, and the event log has them all.
         let mirror = io::stdout().is_terminal();
         let logger = Logger::spawn(Log::new(dir.join(EVENTS_FILE), events_cap, ""), mirror).ok();
-        // One buffer is the recorder's own; the rest wait to be taken.
-        let (give_back, free) = mpsc::sync_channel(SAMPLE_QUEUE + 1);
-        for _ in 1..SAMPLE_QUEUE {
-            let _ = give_back.try_send(String::with_capacity(1024));
-        }
-        let samples = spawn_samples(
+        let samples = spawn_rows(
+            "membrake-samples",
+            "sample",
+            "sample(s) were dropped while the samples file was not keeping up",
             Log::new(dir.join(SAMPLES_FILE), samples_cap, HEADER),
             logger.as_ref().map(|l| l.queue.clone()),
-            give_back,
+            || String::with_capacity(1024),
+            |log, line| log.append(line.as_bytes()),
         )
         .ok();
         Recorder {
             dir: dir.to_path_buf(),
             samples,
-            free,
-            line: String::with_capacity(1024),
+            trace: None,
             logger,
             dirty: false,
         }
@@ -380,6 +459,55 @@ impl Recorder {
     /// the threads that write them: opening one can block.)
     pub fn ensure_open(&mut self) -> io::Result<()> {
         fs::create_dir_all(&self.dir)
+    }
+
+    fn enable_queue_trace(&mut self) -> io::Result<()> {
+        let mut line = String::new();
+        let rows = spawn_rows(
+            "membrake-queue-trace",
+            "queue trace",
+            "queue trace row(s) were dropped while the trace file was not keeping up",
+            Log::new(
+                self.dir.join(QUEUE_TRACE_FILE),
+                SAMPLES_CAP,
+                QUEUE_TRACE_HEADER,
+            ),
+            self.logger.as_ref().map(|l| l.queue.clone()),
+            || TraceRow {
+                running: Vec::with_capacity(16),
+                ..TraceRow::default()
+            },
+            move |log, row| {
+                row.format(&mut line);
+                log.append(line.as_bytes())
+            },
+        )?;
+        self.trace = Some(rows);
+        Ok(())
+    }
+
+    /// Called with the scheduler locked. Take only the active tick's numbers, without
+    /// formatting, waiting for a buffer or doing any file work.
+    pub(crate) fn queue_sample(&mut self, s: &Signals, sched: &Scheduler) {
+        let Some(trace) = &mut self.trace else { return };
+        if sched.running().is_empty() && sched.waiting().is_empty() {
+            return;
+        }
+        trace.record(|row| {
+            row.wall = s.wall;
+            row.time = sched.sample_time();
+            row.background = sched.used();
+            row.cap = sched.cap().unwrap_or(0);
+            row.running.clear();
+            row.running
+                .extend(sched.running().iter().map(|job| TraceJob {
+                    id: job.id,
+                    session: job.session,
+                    need: job.need,
+                    footprint: job.latest_footprint().unwrap_or(0),
+                    charge: job.reservation(row.time),
+                }));
+        });
     }
 
     /// Hands one sample to the thread that writes the samples file. `jobs` is the candidate
@@ -397,26 +525,14 @@ impl Recorder {
         jobs: Option<&[Job]>,
         reservations: &[Reservation],
     ) {
-        let Some(samples) = &self.samples else {
-            return;
-        };
-        if self.line.capacity() == 0 {
-            match self.free.try_recv() {
-                Ok(line) => self.line = line,
-                Err(_) => return samples.count_dropped(),
-            }
-        }
-        format_row_with_admissions(&mut self.line, s, step, jobs, reservations);
-        if let Err(SampleMsg::Line(line)) =
-            samples.offer(SampleMsg::Line(std::mem::take(&mut self.line)))
-        {
-            self.line = line;
+        if let Some(samples) = &mut self.samples {
+            samples.record(|line| format_row_with_admissions(line, s, step, jobs, reservations));
         }
     }
 
     fn sync_samples(&self) {
         if let Some(samples) = &self.samples {
-            let _ = samples.try_send(SampleMsg::Sync);
+            let _ = samples.spool.try_send(SampleMsg::Sync);
         }
     }
 
@@ -448,7 +564,7 @@ impl Recorder {
         }
     }
 
-    /// Waits up to `timeout` for both threads to write and sync everything queued so far.
+    /// Waits up to `timeout` for all threads to write and sync everything queued so far.
     /// False if they had not by then (a disk or terminal is stuck). For shutdown and tests;
     /// the sampling loop never calls this.
     pub fn flush(&self, timeout: Duration) -> bool {
@@ -467,11 +583,14 @@ impl Recorder {
             }
         }
         if let Some(samples) = &self.samples {
-            match send_by(
-                |m| samples.try_send(m),
-                SampleMsg::Flush(done.clone()),
-                deadline,
-            ) {
+            match samples.flush(done.clone(), deadline) {
+                Sent::Queued => waiting += 1,
+                Sent::Gone => {}
+                Sent::Full => return false,
+            }
+        }
+        if let Some(trace) = &self.trace {
+            match trace.flush(done.clone(), deadline) {
                 Sent::Queued => waiting += 1,
                 Sent::Gone => {}
                 Sent::Full => return false,

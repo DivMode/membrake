@@ -730,16 +730,19 @@ impl Broker {
     pub fn tick(&mut self, s: &Signals, tight: bool, frozen: bool) -> Vec<Note> {
         self.begin_sample();
         self.measure(s.time);
-        self.schedule(s, tight, frozen, &Policy::default())
+        self.schedule(s, tight, frozen, &Policy::default(), |_| {})
     }
 
     /// Publish this sample's admission conditions after the engine has acted.
+    /// `observe` sees the same state as the status snapshot, before socket-side changes.
+    /// Only copy numbers here. Formatting and file work must stay outside the lock.
     pub(crate) fn schedule(
         &mut self,
         s: &Signals,
         tight: bool,
         frozen: bool,
         policy: &Policy,
+        observe: impl FnOnce(&Scheduler),
     ) -> Vec<Note> {
         let mut notes = Vec::new();
         let sample = Sample {
@@ -811,6 +814,7 @@ impl Broker {
                 }));
             }
             core.sched.snapshot(&learned, &mut self.view);
+            observe(&core.sched);
             lost
         };
         self.sampling.store(false, Ordering::Release);
@@ -1768,6 +1772,7 @@ fn accept_some(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recorder::Recorder;
     use crate::signals::Pressure;
     use crate::testutil::{mkfifo, orphan_group, scratch};
     use std::os::unix::fs::PermissionsExt;
@@ -1924,6 +1929,90 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn queue_trace_records_the_live_charge_after_a_plateau() {
+        use crate::queue::GIB;
+
+        let (mut broker, _, dir) = broker("trace", true);
+        let core = Arc::clone(&broker.core);
+        let mut rec = Recorder::for_run(&dir, true);
+        let mut tick = |time: u32, frozen| {
+            let mut s = reading(f64::from(time), 75);
+            s.wall = 1_700_000_000.0 + s.time;
+            s.ram = 100 * GIB;
+            broker.begin_sample();
+            broker.schedule(&s, false, frozen, &Policy::default(), |sched| {
+                rec.queue_sample(&s, sched);
+            });
+        };
+        tick(0, false); // Empty queue.
+        let id = lock(&core).sched.enqueue(
+            123,
+            "private label".into(),
+            "private signature".into(),
+            RequestClass::Default,
+            signals::wall(),
+        );
+        tick(1, true); // Waiting only.
+        tick(2, false); // Admitted, no footprint yet.
+        for time in 3..=33 {
+            let bytes = if time == 33 { GIB } else { 2 * GIB };
+            lock(&core).sched.observe(id, bytes, f64::from(time));
+            tick(time, false);
+        }
+        let (need, charge) = {
+            let core = lock(&core);
+            let job = &core.sched.running()[0];
+            (job.need, job.reservation(core.sched.sample_time()))
+        };
+        assert!(charge < need);
+        tick(34, false); // A missing measurement restores the charge, but retains the last footprint.
+        assert!(rec.flush(Duration::from_secs(5)));
+        let text = fs::read_to_string(dir.join("queue-trace.tsv")).unwrap();
+        let rows: Vec<_> = text.lines().collect();
+        assert_eq!(rows.len(), 35);
+        assert_eq!(rows[0], "time\tuptime\tbackground\tcap\trunning");
+        let cap = 60 * GIB;
+        let used = 25 * GIB;
+        assert_eq!(rows[1], format!("1700000001.000\t1.000\t{used}\t{cap}\t"));
+        assert_eq!(
+            rows[2],
+            format!("1700000002.000\t2.000\t{used}\t{cap}\t{id}:123:{need}:0:{need}")
+        );
+        // The last five readings attribute 2, 2, 2, 2 and 1 GiB to this job.
+        let background = (4 * 23 + 24) * GIB / 5;
+        assert_eq!(
+            rows[33],
+            format!("1700000033.000\t33.000\t{background}\t{cap}\t{id}:123:{need}:{GIB}:{charge}")
+        );
+        assert!(rows[34].ends_with(&format!("\t{id}:123:{need}:{GIB}:{need}")));
+        drop(broker);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_trace_is_off_by_default_even_with_a_running_job() {
+        let (mut broker, _, dir) = broker("trace-off", true);
+        let mut rec = Recorder::for_run(&dir, false);
+        lock(&broker.core).sched.enqueue(
+            123,
+            "build".into(),
+            "build".into(),
+            RequestClass::Default,
+            signals::wall(),
+        );
+        let s = reading(1.0, 80);
+        broker.begin_sample();
+        broker.schedule(&s, false, false, &Policy::default(), |sched| {
+            assert_eq!(sched.running().len(), 1);
+            rec.queue_sample(&s, sched);
+        });
+        assert!(rec.flush(Duration::from_secs(5)));
+        assert!(!dir.join("queue-trace.tsv").try_exists().unwrap());
+        drop(broker);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// The client is told where it stands, and then to go, and only when memory allows. The
