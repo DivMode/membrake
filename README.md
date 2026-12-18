@@ -459,7 +459,7 @@ membrake replay samples.tsv    # run a recording back through the policy
 | `--on-event CMD` | — | Run on every freeze, resume and kill, with `MEMBRAKE_*` variables |
 | `--state-dir DIR` | `/var/db/membrake` | Records of frozen jobs and the queue's `queue.tsv`, `sizes.tsv` and `cap.tsv` |
 | `--socket PATH` | `/var/run/membrake.sock` | Where [`membrake exec`](#queue-membrake-exec) asks for its turn (mode 0666) |
-| `exec --class ci` | — | Put waiting CI jobs ahead of other waiting jobs under the same memory cap |
+| `exec --class ci` | — | Put waiting CI jobs first under the same memory cap and report timings on stderr |
 | `--log-dir DIR` | `/var/log/membrake` | `samples.tsv` and `events.log` (dry runs default to a `dry-run` subdirectory) |
 | `--queue-trace` | off | Record each running job's admission charge in `queue-trace.tsv` |
 | `--dry-run` | off | Decide and log, send nothing |
@@ -510,6 +510,19 @@ stderr whenever its place in the queue changes:
 ```text
 membrake: queued for memory (position 2, needs 1.0 GiB)
 ```
+
+With `--class ci`, `membrake exec` also writes one timing line to stderr when
+`wait4` returns usage for the admitted command, even on a nonzero exit.
+
+```text
+membrake: real 12.345s user 18.210s sys 0.432s
+```
+
+`real` is the elapsed time reported to the queue, from launch until exit or
+timeout. It includes freezes and excludes queue waits and cleanup. `user` and
+`sys` count CPU seconds in user and kernel mode for the command and the
+descendants it waited for. Parallel work can use more CPU seconds than elapsed
+seconds. Nested calls that share a turn print no separate timing line.
 
 `--run-timeout <DURATION>` takes a positive whole number with an optional `s`,
 `m` or `h` suffix (bare numbers are seconds), starts after launch, and pauses
@@ -612,9 +625,8 @@ ahead of other waiting jobs. Within each class, requests that have waited
 less than 60 s prefer the longest learned runtime first (LPT) to minimise
 batch makespan, breaking ties by arrival time; once a request has waited
 60 s it moves ahead of younger requests in strict FIFO order so shorter jobs
-cannot starve. The class changes queue order only. The memory cap and the
-admission rules below apply equally to both classes, so another job can still
-backfill around a CI head.
+cannot starve. The memory cap and the admission rules below apply equally to
+both classes, so another job can still backfill around a CI head.
 
 Requests waiting for the first run's measurement yield their turn. In calm
 memory, if a head without a learned runtime is waiting to fit and has waited

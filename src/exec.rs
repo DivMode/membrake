@@ -716,9 +716,9 @@ fn wait_for_run(pid: i32, started: Instant, limit: Duration) -> Result<Option<bo
     }
 }
 
-/// Collects the command, and with it the hold on its group's number, and gives its exit code.
+/// Collects the command, releasing the hold on its group's number, and returns its status and usage.
 /// The group is unpublished first, so no signal handler sends to the number after this.
-fn release(pid: i32, elapsed: Duration) -> (i32, Option<Completion>) {
+fn release(pid: i32) -> (i32, Option<libc::rusage>) {
     GROUP.store(0, Ordering::SeqCst);
     let mut status = 0;
     // SAFETY: wait4 populates this out-parameter for the child we started.
@@ -737,14 +737,6 @@ fn release(pid: i32, elapsed: Duration) -> (i32, Option<Completion>) {
             return (1, None);
         }
     }
-    let stats = Completion {
-        elapsed_ms: elapsed
-            .as_nanos()
-            .div_ceil(1_000_000)
-            .clamp(1, u128::from(u64::MAX)) as u64,
-        peak_bytes: usage.ru_maxrss.max(0) as u64,
-        completed: false,
-    };
     let code = if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {
@@ -752,7 +744,7 @@ fn release(pid: i32, elapsed: Duration) -> (i32, Option<Completion>) {
     } else {
         1
     };
-    (code, Some(stats))
+    (code, Some(usage))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1145,15 +1137,35 @@ fn run_command(
         tell(&link, Message::Done(TIMED_OUT, None));
         return TIMED_OUT;
     }
-    let (code, mut stats) = release(pid, elapsed);
+    let (code, usage) = release(pid);
     let code = if timed_out { TIMED_OUT } else { code };
     if let Some(before) = held {
         restore_signals(&before);
     }
-    if let Some(stats) = stats.as_mut() {
-        stats.completed = exited && !FORWARDED.load(Ordering::SeqCst);
-    }
+    let elapsed_ms = elapsed
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .clamp(1, u128::from(u64::MAX)) as u64;
+    let stats = usage.as_ref().map(|usage| Completion {
+        elapsed_ms,
+        peak_bytes: usage.ru_maxrss.max(0) as u64,
+        completed: exited && !FORWARDED.load(Ordering::SeqCst),
+    });
     tell(&link, Message::Done(code, stats));
+    if let Message::Request {
+        class: RequestClass::Ci,
+        ..
+    } = request
+        && let Some(usage) = usage
+    {
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + f64::from(t.tv_usec) / 1_000_000.0;
+        say(&format!(
+            "real {:.3}s user {:.3}s sys {:.3}s",
+            elapsed_ms as f64 / 1_000.0,
+            seconds(usage.ru_utime),
+            seconds(usage.ru_stime),
+        ));
+    }
     code
 }
 
