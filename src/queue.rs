@@ -1534,6 +1534,9 @@ impl Scheduler {
 }
 
 #[cfg(test)]
+mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
